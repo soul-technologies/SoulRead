@@ -96,11 +96,12 @@ run_case() { # name scheme fs size_mb label volindex
     exit 1
   fi
   # the writer prints what it meant to write; a file it later deleted is meant to be gone
+  # two passes: the delete lines come last, so the first pass collects them
   awk -F'|' '
-    $1 == "EXPECT" && $2 == "DELETED" { gone[$4] = 1; next }
+    FNR == NR { if ($1 == "EXPECT" && $2 == "DELETED") gone[$4] = 1; next }
     $1 == "EXPECT" && $2 == "D" { if (!($4 in gone)) print "D|" $3 "|" $4 }
     $1 == "EXPECT" && $2 == "F" { if (!($6 in gone)) print "F|" $3 "|" $4 "|" $5 "|" $6 }
-  ' "$WORK/$name.expect" | LC_ALL=C sort > "$WORK/$name.expected"
+  ' "$WORK/$name.expect" "$WORK/$name.expect" | LC_ALL=C sort > "$WORK/$name.expected"
 
   echo "== $name: fsck after writing"
   fsck_image "$fs" "$img" "$offset_mb" "$WORK/$name.fsck"
