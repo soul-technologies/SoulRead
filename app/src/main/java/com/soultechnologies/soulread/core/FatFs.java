@@ -197,8 +197,12 @@ public final class FatFs implements Fs {
             }
             String shortName = shortName(data, off);
             String name;
-            if (lfn != null && shortNameChecksum(data, off) == lfnChecksum) {
-                name = trimLfn(lfn.toString());
+            if (lfn != null) {
+                // The long name is what the file is called; the 8.3 alias is a fallback
+                // for entries whose long-name set is damaged. Some tools write short
+                // names as raw UTF-8, so a checksum mismatch is not enough to drop it.
+                String longName = trimLfn(lfn.toString());
+                name = longName.isEmpty() ? shortName : longName;
             } else {
                 name = shortName;
             }

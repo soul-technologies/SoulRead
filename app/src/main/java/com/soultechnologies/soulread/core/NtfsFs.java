@@ -47,12 +47,12 @@ public final class NtfsFs implements Fs {
             throw new IOException("bad NTFS geometry");
         }
         clusterSize = bytesPerSector * spc;
-        // NTFS boot sector: total sectors at 0x20, MFT LCN at 0x28, MFT mirror at 0x30,
-        // clusters per file record at 0x38, per index buffer at 0x3C, serial at 0x40.
-        totalSectors = Bytes.u64(b, 32);
-        long mftLcn = Bytes.u64(b, 40);
-        int cpr = b[56];
-        int cpi = b[60];
+        // NTFS boot sector: total sectors at 0x28, MFT LCN at 0x30, MFT mirror at 0x38,
+        // clusters per file record at 0x40 (signed), per index buffer at 0x44 (signed).
+        totalSectors = Bytes.u64(b, 40);
+        long mftLcn = Bytes.u64(b, 48);
+        int cpr = b[64];
+        int cpi = b[68];
         recordSize = cpr > 0 ? cpr * clusterSize : (1 << Math.min(16, -cpr));
         indexBufferSize = cpi > 0 ? cpi * clusterSize : (1 << Math.min(16, -cpi));
         if (recordSize < 512 || recordSize > 65536 || indexBufferSize < 512 || indexBufferSize > 65536) {
