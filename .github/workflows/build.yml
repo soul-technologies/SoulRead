@@ -44,6 +44,14 @@ jobs:
           KEEP_IMAGES: "1"
         run: sudo --preserve-env=PATH,JAVA_HOME,KEEP_IMAGES bash scripts/image-tests.sh
 
+      - name: keep the images for debugging
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: /tmp/soulread-images/ntfs-mbr.img
+          if-no-files-found: ignore
+
       - name: ntfs sample bytes
         if: always()
         run: |
