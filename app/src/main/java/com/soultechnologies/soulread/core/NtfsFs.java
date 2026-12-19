@@ -349,13 +349,17 @@ public final class NtfsFs implements Fs {
         if (usaOffset < 0 || usaCount <= 0 || usaOffset + usaCount * 2 > rec.length) {
             return false;
         }
-        int usn = rec[usaOffset] & 0xFF;
+        // The update sequence number is two bytes, and the last two bytes of every
+        // sector carry both of them; comparing them as one byte rejects every real
+        // record whose USN is above 0xFF.
+        int usn0 = rec[usaOffset] & 0xFF;
+        int usn1 = rec[usaOffset + 1] & 0xFF;
         for (int i = 1; i < usaCount; i++) {
             int pos = i * sectorSize - 2;
             if (pos < 0 || pos + 1 >= rec.length) {
                 return false;
             }
-            if ((rec[pos] & 0xFF) != usn || (rec[pos + 1] & 0xFF) != usn) {
+            if ((rec[pos] & 0xFF) != usn0 || (rec[pos + 1] & 0xFF) != usn1) {
                 return false;
             }
             rec[pos] = rec[usaOffset + i * 2];
