@@ -60,8 +60,9 @@ public final class SelfTest {
                 fs = FsDetector.open(volDev);
             } catch (IOException e) {
                 System.err.println("volume " + v.index + " not readable: " + e);
+                e.printStackTrace();
                 lines.add("VOL|" + v.index + "|" + v.scheme + "|" + v.startLba + "|" + v.blockCount
-                        + "|" + fsName + "|" + v.name + "|" + (-1));
+                        + "|" + fsName + "|" + v.name + "|-1|ERROR " + e);
                 continue;
             }
             lines.add("VOL|" + v.index + "|" + v.scheme + "|" + v.startLba + "|" + v.blockCount

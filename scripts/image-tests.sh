@@ -91,22 +91,28 @@ run_case() { # name scheme fs size_mb label volindex
     > "$WORK/$name.raw" 2> "$WORK/$name.err"
   local code=$?
   set -e
+  grep '^VOL|' "$WORK/$name.raw" || true
+  grep -v '^VOL|' "$WORK/$name.raw" > "$WORK/$name.actual" || true
   if [ $code -ne 0 ]; then
     echo "FAILED $name: the reader errored"
     cat "$WORK/$name.err"
-    exit 1
+    head -40 "$WORK/$name.actual"
+    FAILURES=$((FAILURES + 1))
+    rm -f "$img"
+    return 0
   fi
-  grep '^VOL|' "$WORK/$name.raw" || true
-  grep -v '^VOL|' "$WORK/$name.raw" > "$WORK/$name.actual"
   if ! diff -u "$WORK/$name.expected" "$WORK/$name.actual" > "$WORK/$name.diff"; then
     echo "FAILED $name: the listing does not match the filesystem"
-    head -80 "$WORK/$name.diff"
-    exit 1
+    head -60 "$WORK/$name.diff"
+    FAILURES=$((FAILURES + 1))
+    rm -f "$img"
+    return 0
   fi
   echo "OK $name ($(wc -l < "$WORK/$name.expected") entries match, every file hashed)"
   rm -f "$img"
 }
 
+FAILURES=0
 echo "== NTFS on an MBR disk (what Windows makes of an external drive)"
 run_case ntfs-mbr mbr ntfs 300 NTFSVOL 1
 echo "== exFAT on an MBR disk"
@@ -122,4 +128,8 @@ run_case exfat-none none exfat 200 EXFATPLAIN 0
 echo "== FAT16 on a small stick"
 run_case fat16-none none fat16 64 FAT16VOL 0
 echo
+if [ "$FAILURES" -ne 0 ]; then
+  echo "$FAILURES image test(s) failed"
+  exit 1
+fi
 echo "all image tests passed"
