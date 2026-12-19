@@ -1,0 +1,961 @@
+package com.soultechnologies.soulread;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import com.soultechnologies.soulread.core.BlockDevice;
+import com.soultechnologies.soulread.core.Fs;
+import com.soultechnologies.soulread.core.FsDetector;
+import com.soultechnologies.soulread.core.FsEntry;
+import com.soultechnologies.soulread.core.FsType;
+import com.soultechnologies.soulread.core.PartitionTable;
+import com.soultechnologies.soulread.core.Volume;
+
+import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+/** The whole app: find the drive, show its files, copy what he picks to the phone. */
+public final class MainActivity extends Activity {
+    private static final String ACTION_USB_PERMISSION = "com.soultechnologies.soulread.USB_PERMISSION";
+    private static final int BG = 0xFF0B1220;
+    private static final int CARD = 0xFF15202F;
+    private static final int TEXT = 0xFFE9EEF5;
+    private static final int MUTED = 0xFF8FA0B5;
+    private static final int GOLD = 0xFFF2B441;
+    private static final int TEAL = 0xFF48D1BE;
+
+    private UsbManager usb;
+    private ExecutorService io;
+    private final Handler main = new Handler(Looper.getMainLooper());
+
+    private FrameLayout root;
+    private LinearLayout idlePanel;
+    private LinearLayout listPanel;
+    private LinearLayout busyPanel;
+    private TextView hintView;
+    private TextView busyText;
+    private TextView pathView;
+    private TextView statusView;
+    private ListView list;
+    private final List<Row> rows = new ArrayList<>();
+    private RowAdapter adapter;
+
+    private UsbDevice device;
+    private UsbMassStorage storage;
+    private BlockDevice blockDevice;
+    private final List<VolumeInfo> volumes = new ArrayList<>();
+    private VolumeInfo currentVolume;
+    private Fs fs;
+    private final ArrayDeque<FsEntry> dirStack = new ArrayDeque<>();
+    private final ArrayDeque<String> pathStack = new ArrayDeque<>();
+    private boolean showingVolumes;
+
+    private static final class VolumeInfo {
+        Volume volume;
+        FsType type;
+        String label = "";
+        long total;
+        long free;
+    }
+
+    private static final class Row {
+        String name;
+        String meta;
+        boolean dir;
+        FsEntry entry;
+        VolumeInfo volume;
+    }
+
+    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            if (ACTION_USB_PERMISSION.equals(action)) {
+                UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                if (granted) {
+                    if (d == null) {
+                        d = firstMassStorage();
+                    }
+                    if (d != null) {
+                        connect(d);
+                    }
+                } else {
+                    showIdle("من غير إذن USB مش هقدر أفتح الهارد. اضغط الزر وجرب تاني.");
+                }
+            } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                if (d == null || !UsbMassStorage.isMassStorage(d)) {
+                    return;
+                }
+                if (usb.hasPermission(d)) {
+                    connect(d);
+                } else {
+                    requestPermission(d);
+                }
+            } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                disconnect("الهارد اتفصل");
+            }
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        usb = (UsbManager) getSystemService(Context.USB_SERVICE);
+        io = Executors.newSingleThreadExecutor();
+        buildUi();
+        registerReceivers();
+        if (getIntent() != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(getIntent().getAction())) {
+            UsbDevice d = getIntent().getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (d != null && UsbMassStorage.isMassStorage(d)) {
+                if (usb.hasPermission(d)) {
+                    connect(d);
+                } else {
+                    requestPermission(d);
+                }
+                return;
+            }
+        }
+        showIdle(null);
+        scanQuietly();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent != null && UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(intent.getAction())) {
+            UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (d != null && UsbMassStorage.isMassStorage(d)) {
+                if (usb.hasPermission(d)) {
+                    connect(d);
+                } else {
+                    requestPermission(d);
+                }
+            }
+        }
+    }
+
+    private void registerReceivers() {
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_USB_PERMISSION);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        filter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(usbReceiver, filter);
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            unregisterReceiver(usbReceiver);
+        } catch (RuntimeException ignored) {
+            // never registered
+        }
+        io.shutdownNow();
+        closeDrive();
+        super.onDestroy();
+    }
+
+    // ---------------------------------------------------------------- ui
+
+    private int dp(float v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private void buildUi() {
+        root = new FrameLayout(this);
+        root.setBackgroundColor(BG);
+
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        root.addView(column, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(18), dp(14), dp(18), dp(10));
+        ImageView mark = new ImageView(this);
+        mark.setImageResource(R.drawable.logo);
+        header.addView(mark, new LinearLayout.LayoutParams(dp(34), dp(34)));
+        LinearLayout titles = new LinearLayout(this);
+        titles.setOrientation(LinearLayout.VERTICAL);
+        titles.setPadding(dp(12), 0, 0, 0);
+        TextView title = new TextView(this);
+        title.setText("Soul Read");
+        title.setTextColor(TEXT);
+        title.setTextSize(19);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        TextView subtitle = new TextView(this);
+        subtitle.setText("قارئ الهارد الخارجي");
+        subtitle.setTextColor(MUTED);
+        subtitle.setTextSize(12);
+        titles.addView(title);
+        titles.addView(subtitle);
+        header.addView(titles, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView about = new TextView(this);
+        about.setText("عن التطبيق");
+        about.setTextColor(MUTED);
+        about.setTextSize(12);
+        about.setPadding(dp(10), dp(8), 0, dp(8));
+        about.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                showAbout();
+            }
+        });
+        header.addView(about);
+        column.addView(header);
+
+        idlePanel = new LinearLayout(this);
+        idlePanel.setOrientation(LinearLayout.VERTICAL);
+        idlePanel.setGravity(Gravity.CENTER);
+        idlePanel.setPadding(dp(28), dp(10), dp(28), dp(24));
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(R.drawable.logo);
+        idlePanel.addView(logo, new LinearLayout.LayoutParams(dp(132), dp(132)));
+        TextView name = new TextView(this);
+        name.setText("Soul Read");
+        name.setTextColor(TEXT);
+        name.setTextSize(26);
+        name.setGravity(Gravity.CENTER);
+        name.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        idlePanel.addView(name, spaced(0, dp(6)));
+        TextView credit = new TextView(this);
+        credit.setText("AHMED ADEL / Soul Technologies");
+        credit.setTextColor(GOLD);
+        credit.setTextSize(11);
+        credit.setGravity(Gravity.CENTER);
+        credit.setLetterSpacing(0.12f);
+        idlePanel.addView(credit, spaced(0, dp(18)));
+        hintView = new TextView(this);
+        hintView.setTextColor(MUTED);
+        hintView.setTextSize(14);
+        hintView.setGravity(Gravity.CENTER);
+        hintView.setLineSpacing(dp(4), 1f);
+        idlePanel.addView(hintView, spaced(0, dp(10)));
+        Button scan = new Button(this);
+        scan.setText("دوّر على الهارد");
+        scan.setAllCaps(false);
+        scan.setTextColor(BG);
+        scan.setBackgroundResource(R.drawable.button_gold);
+        scan.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                scan();
+            }
+        });
+        LinearLayout.LayoutParams scanParams = new LinearLayout.LayoutParams(dp(190), dp(46));
+        scanParams.topMargin = dp(22);
+        idlePanel.addView(scan, scanParams);
+        column.addView(idlePanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        listPanel = new LinearLayout(this);
+        listPanel.setOrientation(LinearLayout.VERTICAL);
+        listPanel.setVisibility(View.GONE);
+        pathView = new TextView(this);
+        pathView.setTextColor(GOLD);
+        pathView.setTextSize(12);
+        pathView.setPadding(dp(18), dp(4), dp(18), dp(6));
+        pathView.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!dirStack.isEmpty()) {
+                    dirStack.pop();
+                    pathStack.pop();
+                    loadDir(dirStack.peek());
+                }
+            }
+        });
+        listPanel.addView(pathView);
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setDividerHeight(0);
+        list.setBackgroundColor(BG);
+        adapter = new RowAdapter();
+        list.setAdapter(adapter);
+        list.setOnItemClickListener(new android.widget.AdapterView.OnItemClickListener() {
+            @Override
+            public void onItemClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                onRow(rows.get(position));
+            }
+        });
+        list.setOnItemLongClickListener(new android.widget.AdapterView.OnItemLongClickListener() {
+            @Override
+            public boolean onItemLongClick(android.widget.AdapterView<?> parent, View view, int position, long id) {
+                Row r = rows.get(position);
+                if (r.entry != null) {
+                    askCopy(r.entry, false);
+                    return true;
+                }
+                return false;
+            }
+        });
+        listPanel.addView(list, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        statusView = new TextView(this);
+        statusView.setTextColor(MUTED);
+        statusView.setTextSize(11);
+        statusView.setPadding(dp(18), dp(8), dp(18), dp(14));
+        listPanel.addView(statusView);
+        column.addView(listPanel, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        busyPanel = new LinearLayout(this);
+        busyPanel.setOrientation(LinearLayout.VERTICAL);
+        busyPanel.setGravity(Gravity.CENTER);
+        busyPanel.setBackgroundColor(0xE6000000);
+        busyPanel.setVisibility(View.GONE);
+        ProgressBar bar = new ProgressBar(this);
+        busyPanel.addView(bar, new LinearLayout.LayoutParams(dp(46), dp(46)));
+        busyText = new TextView(this);
+        busyText.setTextColor(TEXT);
+        busyText.setTextSize(14);
+        busyText.setGravity(Gravity.CENTER);
+        busyText.setPadding(0, dp(14), 0, 0);
+        busyPanel.addView(busyText);
+        root.addView(busyPanel, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        setContentView(root);
+    }
+
+    private LinearLayout.LayoutParams spaced(int w, int topMargin) {
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(
+                w == 0 ? ViewGroup.LayoutParams.WRAP_CONTENT : w, ViewGroup.LayoutParams.WRAP_CONTENT);
+        p.topMargin = topMargin;
+        p.gravity = Gravity.CENTER_HORIZONTAL;
+        return p;
+    }
+
+    private void showAbout() {
+        String text = "Soul Read 1.0.0\n"
+                + "AHMED ADEL / Soul Technologies\n\n"
+                + "بيقرا الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32.\n"
+                + "النسخة دي قراية بس، مش بتكتب على الهارد.\n\n"
+                + "USB Mass Storage و SCSI: مكتوبين من الصفر على Android USB Host API.\n"
+                + "قارئ NTFS و exFAT و FAT32: مكتوبين من الصفر في التطبيق، من غير مكتبات خارجية.\n"
+                + "مفيش أي كود من مشروع تاني جوه التطبيق.\n\n"
+                + "شكر وتقدير للمراجع المفتوحة اللي استندت عليها:\n"
+                + "• libaums (Apache-2.0) - تصميم طبقة USB Mass Storage\n"
+                + "• OTGMaster (GPL-3.0) - مرجع لطريقة قراية الهارد من غير روت\n"
+                + "• Microsoft NTFS / exFAT / FAT specification - توثيق صيغ الملفات\n"
+                + "• Android USB Host API - منصة الاتصال بالهارد";
+        new AlertDialog.Builder(this)
+                .setTitle("عن التطبيق")
+                .setMessage(text)
+                .setPositiveButton("تمام", null)
+                .show();
+    }
+
+    private void showIdle(String message) {
+        idlePanel.setVisibility(View.VISIBLE);
+        listPanel.setVisibility(View.GONE);
+        busyPanel.setVisibility(View.GONE);
+        hintView.setText(message != null ? message
+                : "وصّل الهارد بكابل OTG، وشغّل USB OTG من إعدادات الموبايل لو مش شايفه.\nالقراية بس: التطبيق ده مش بيكتب على الهارد.");
+    }
+
+    private void showBusy(String message) {
+        busyText.setText(message);
+        busyPanel.setVisibility(View.VISIBLE);
+        idlePanel.setVisibility(View.GONE);
+        listPanel.setVisibility(View.GONE);
+    }
+
+    private void showError(String title, String detail) {
+        busyPanel.setVisibility(View.GONE);
+        idlePanel.setVisibility(View.VISIBLE);
+        listPanel.setVisibility(View.GONE);
+        hintView.setText(title + (detail == null || detail.isEmpty() ? "" : "\n" + detail));
+    }
+
+    private void showVolumes() {
+        showingVolumes = true;
+        busyPanel.setVisibility(View.GONE);
+        idlePanel.setVisibility(View.GONE);
+        listPanel.setVisibility(View.VISIBLE);
+        rows.clear();
+        for (VolumeInfo v : volumes) {
+            Row r = new Row();
+            r.name = (v.label == null || v.label.isEmpty() ? "هارد USB" : v.label);
+            r.meta = FsDetector.name(v.type) + " • " + Fmt.size(v.total);
+            r.dir = true;
+            r.volume = v;
+            rows.add(r);
+        }
+        adapter.notifyDataSetChanged();
+        pathView.setText("اختار التقسيمة");
+        statusView.setText(volumes.size() + " تقسيمة");
+    }
+
+    private void showBrowser() {
+        showingVolumes = false;
+        busyPanel.setVisibility(View.GONE);
+        idlePanel.setVisibility(View.GONE);
+        listPanel.setVisibility(View.VISIBLE);
+        updatePath();
+    }
+
+    private void updatePath() {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Iterator<String> it = pathStack.descendingIterator(); it.hasNext(); ) {
+            sb.append('/').append(it.next());
+        }
+        if (sb.length() == 0) {
+            sb.append('/');
+        }
+        pathView.setText(sb.toString());
+        if (currentVolume != null) {
+            String free = currentVolume.free > 0 ? Fmt.size(currentVolume.free) + " فاضي من " : "";
+            statusView.setText(FsDetector.name(currentVolume.type) + " • " + free
+                    + Fmt.size(currentVolume.total) + " • " + rows.size() + " عنصر");
+        }
+    }
+
+    // ---------------------------------------------------------------- usb
+
+    private UsbDevice firstMassStorage() {
+        Map<String, UsbDevice> devices = usb.getDeviceList();
+        for (UsbDevice d : devices.values()) {
+            if (UsbMassStorage.isMassStorage(d)) {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    private void scanQuietly() {
+        UsbDevice d = firstMassStorage();
+        if (d != null && usb.hasPermission(d)) {
+            connect(d);
+        }
+    }
+
+    private void scan() {
+        UsbDevice d = firstMassStorage();
+        if (d == null) {
+            showIdle("مفيش هارد موصول. وصّل الكابل وشغّل OTG وجرب تاني.");
+            return;
+        }
+        if (!usb.hasPermission(d)) {
+            requestPermission(d);
+            return;
+        }
+        connect(d);
+    }
+
+    private void requestPermission(UsbDevice d) {
+        try {
+            PendingIntent pi = PendingIntent.getBroadcast(this, 0,
+                    new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            usb.requestPermission(d, pi);
+            showIdle("مستني إذن الـ USB من الأندرويد…");
+        } catch (RuntimeException e) {
+            showError("مش قادر أطلب إذن USB", e.getMessage());
+        }
+    }
+
+    private void disconnect(String why) {
+        closeDrive();
+        showIdle(why);
+    }
+
+    private void closeDrive() {
+        if (storage != null) {
+            try {
+                storage.close();
+            } catch (RuntimeException ignored) {
+                // already gone
+            }
+        }
+        storage = null;
+        blockDevice = null;
+        fs = null;
+        currentVolume = null;
+        volumes.clear();
+        dirStack.clear();
+        pathStack.clear();
+        rows.clear();
+        if (adapter != null) {
+            adapter.notifyDataSetChanged();
+        }
+    }
+
+    private void connect(final UsbDevice d) {
+        device = d;
+        showBusy("بفتح الهارد…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    closeDriveOnWorker();
+                    final UsbMassStorage s = UsbMassStorage.open(usb, d);
+                    final BlockDevice bd = new UsbBlockDevice(s);
+                    List<Volume> parts = PartitionTable.parse(bd);
+                    final List<VolumeInfo> found = new ArrayList<>();
+                    for (Volume v : parts) {
+                        FsType t;
+                        try {
+                            t = FsDetector.detect(v.open(bd));
+                        } catch (IOException e) {
+                            t = FsType.UNKNOWN;
+                        }
+                        if (t == FsType.UNKNOWN || t == FsType.EMPTY) {
+                            continue;
+                        }
+                        VolumeInfo info = new VolumeInfo();
+                        info.volume = v;
+                        info.type = t;
+                        info.total = v.blockCount * bd.blockSize();
+                        info.free = -1;
+                        try {
+                            Fs probe = FsDetector.open(v.open(bd));
+                            info.label = probe.label();
+                            if (probe.totalBytes() > 0) {
+                                info.total = probe.totalBytes();
+                            }
+                            info.free = probe.freeBytes();
+                        } catch (IOException e) {
+                            info.label = v.name;
+                        }
+                        found.add(info);
+                    }
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            storage = s;
+                            blockDevice = bd;
+                            volumes.clear();
+                            volumes.addAll(found);
+                            if (found.isEmpty()) {
+                                showError("الهارد اتقرا، بس مفيش تقسيمة أعرفها",
+                                        "الصيغ المدعومة: NTFS و exFAT و FAT32. لو الهارد عليه صيغة تانية زي ext4 أو مشفّر، التطبيق مش هيفتحه.");
+                            } else if (found.size() == 1) {
+                                openVolume(found.get(0));
+                            } else {
+                                showVolumes();
+                            }
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showError("مش قادر أقرا الهارد", explain(e));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void closeDriveOnWorker() {
+        if (storage != null) {
+            try {
+                storage.close();
+            } catch (RuntimeException ignored) {
+                // already gone
+            }
+            storage = null;
+        }
+    }
+
+    private String explain(IOException e) {
+        String m = e.getMessage();
+        if (m == null) {
+            return "خطأ غير معروف";
+        }
+        if (m.contains("claim")) {
+            return "جهاز تاني ماسك الهارد. اقفل أي تطبيق بيقرا منه وجرب تاني.";
+        }
+        if (m.contains("never became ready")) {
+            return "الهارد مش بيستجيب. اتأكد إن الكهرباء واصلة ليه (لو ليه فيشة) وجرب كابل تاني.";
+        }
+        return m;
+    }
+
+    private void openVolume(final VolumeInfo info) {
+        showBusy("بقرا " + FsDetector.name(info.type) + "…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final Fs f = FsDetector.open(info.volume.open(blockDevice));
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            fs = f;
+                            currentVolume = info;
+                            dirStack.clear();
+                            pathStack.clear();
+                            showBrowser();
+                            loadDir(null);
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            showError("مش قادر أفتح الملفات", explain(e));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void loadDir(final FsEntry dir) {
+        if (fs == null) {
+            return;
+        }
+        showBusy(dir == null ? "بقرا الملفات…" : "بقرا " + dir.name + "…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final List<FsEntry> entries = fs.list(dir);
+                    Collections.sort(entries, new Comparator<FsEntry>() {
+                        @Override
+                        public int compare(FsEntry a, FsEntry b) {
+                            if (a.directory != b.directory) {
+                                return a.directory ? -1 : 1;
+                            }
+                            return a.name.compareToIgnoreCase(b.name);
+                        }
+                    });
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            rows.clear();
+                            for (FsEntry e : entries) {
+                                Row r = new Row();
+                                r.name = e.name;
+                                r.dir = e.directory;
+                                r.entry = e;
+                                r.meta = e.directory ? "فولدر" : Fmt.size(e.size)
+                                        + (e.modifiedMillis > 0 ? " • " + Fmt.date(e.modifiedMillis) : "");
+                                rows.add(r);
+                            }
+                            busyPanel.setVisibility(View.GONE);
+                            idlePanel.setVisibility(View.GONE);
+                            listPanel.setVisibility(View.VISIBLE);
+                            adapter.notifyDataSetChanged();
+                            updatePath();
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            toast("مش قادر أقرا الفولدر: " + explain(e));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void onRow(Row r) {
+        if (r.volume != null) {
+            openVolume(r.volume);
+            return;
+        }
+        if (r.entry == null) {
+            return;
+        }
+        if (r.entry.directory) {
+            dirStack.push(r.entry);
+            pathStack.push(r.entry.name);
+            loadDir(r.entry);
+        } else {
+            askFile(r.entry);
+        }
+    }
+
+    private void askFile(final FsEntry entry) {
+        String[] options = {"نسخ للموبايل", "فتح", "إلغاء"};
+        new AlertDialog.Builder(this)
+                .setTitle(entry.name)
+                .setItems(options, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        if (which == 0) {
+                            askCopy(entry, false);
+                        } else if (which == 1) {
+                            askCopy(entry, true);
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void askCopy(final FsEntry entry, final boolean openAfter) {
+        String where = "Download/SoulRead/" + volumeName() + currentPath();
+        new AlertDialog.Builder(this)
+                .setTitle(openAfter ? "فتح الملف" : "نسخ للموبايل")
+                .setMessage((openAfter ? "هينسخ " : "هينسخ ") + entry.name + " إلى " + where
+                        + "\n\nالقراية من الهارد بس، مش هيكتب عليه.")
+                .setPositiveButton("ابدأ", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        if (openAfter) {
+                            openFile(entry);
+                        } else {
+                            startCopy(entry);
+                        }
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private String volumeName() {
+        if (currentVolume == null) {
+            return "USB";
+        }
+        String label = currentVolume.label;
+        if (label == null || label.trim().isEmpty()) {
+            return "USB";
+        }
+        return label.trim().replace('/', '-');
+    }
+
+    private String currentPath() {
+        StringBuilder sb = new StringBuilder();
+        for (java.util.Iterator<String> it = pathStack.descendingIterator(); it.hasNext(); ) {
+            sb.append(it.next()).append('/');
+        }
+        return sb.toString();
+    }
+
+    private void startCopy(final FsEntry entry) {
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        final TextView label = new TextView(this);
+        label.setTextColor(TEXT);
+        label.setTextSize(13);
+        label.setPadding(dp(20), dp(8), dp(20), dp(4));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(8), dp(8), dp(8), 0);
+        box.addView(label);
+        box.addView(bar);
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("بنقل الملفات…")
+                .setView(box)
+                .setNegativeButton("إلغاء", null)
+                .setCancelable(false)
+                .create();
+        dialog.show();
+        final boolean[] cancelled = {false};
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cancelled[0] = true;
+                label.setText("بوقف…");
+            }
+        });
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    CopyTask.Result result = CopyTask.copy(getContentResolver(), fs, entry, volumeName(),
+                            currentPath(), new CopyTask.Listener() {
+                                @Override
+                                public void onProgress(final int done, final int total, final String current,
+                                                        final long bytesDone, final long bytesTotal) {
+                                    main.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            label.setText(done + "/" + total + " • " + current);
+                                            if (bytesTotal > 0) {
+                                                bar.setProgress((int) (1000L * bytesDone / bytesTotal));
+                                            }
+                                        }
+                                    });
+                                }
+
+                                @Override
+                                public boolean isCancelled() {
+                                    return cancelled[0];
+                                }
+                            });
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            dialog.dismiss();
+                            toast("تم نسخ " + result.files + " ملف إلى " + result.where);
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            dialog.dismiss();
+                            toast(cancelled[0] ? "اتلغى النسخ" : "النسخ وقف: " + explain(e));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void openFile(final FsEntry entry) {
+        showBusy("بجهز الملف…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final Uri uri = CopyTask.copyOne(getContentResolver(), fs, entry, volumeName(), currentPath());
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            Intent view = new Intent(Intent.ACTION_VIEW);
+                            view.setDataAndType(uri, Fmt.mimeOf(entry.name));
+                            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            try {
+                                startActivity(view);
+                            } catch (RuntimeException e) {
+                                toast("مفيش تطبيق على الموبايل يفتح النوع ده");
+                            }
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            toast("مش قادر أجهز الملف: " + explain(e));
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void toast(String message) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!dirStack.isEmpty()) {
+            dirStack.pop();
+            pathStack.pop();
+            loadDir(dirStack.peek());
+            return;
+        }
+        if (volumes.size() > 1 && !showingVolumes) {
+            showVolumes();
+            return;
+        }
+        if (storage != null) {
+            disconnect("قفلت الهارد");
+            return;
+        }
+        super.onBackPressed();
+    }
+
+    private final class RowAdapter extends BaseAdapter {
+        @Override
+        public int getCount() {
+            return rows.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return rows.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout row;
+            if (convertView instanceof LinearLayout) {
+                row = (LinearLayout) convertView;
+            } else {
+                row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(18), dp(10), dp(18), dp(10));
+                row.setBackgroundResource(R.drawable.row_bg);
+            }
+            Row item = rows.get(position);
+            row.removeAllViews();
+            ImageView icon = new ImageView(MainActivity.this);
+            int res = item.volume != null ? R.drawable.ic_drive
+                    : item.dir ? R.drawable.ic_folder : R.drawable.ic_file;
+            icon.setImageResource(res);
+            row.addView(icon, new LinearLayout.LayoutParams(dp(26), dp(26)));
+            LinearLayout column = new LinearLayout(MainActivity.this);
+            column.setOrientation(LinearLayout.VERTICAL);
+            column.setPadding(dp(14), 0, 0, 0);
+            TextView name = new TextView(MainActivity.this);
+            name.setText(item.name);
+            name.setTextColor(TEXT);
+            name.setTextSize(15);
+            name.setSingleLine(true);
+            name.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
+            TextView meta = new TextView(MainActivity.this);
+            meta.setText(item.meta);
+            meta.setTextColor(MUTED);
+            meta.setTextSize(11);
+            column.addView(name);
+            column.addView(meta);
+            row.addView(column, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            return row;
+        }
+    }
+}

@@ -1,0 +1,348 @@
+package com.soultechnologies.soulread;
+
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbDeviceConnection;
+import android.hardware.usb.UsbEndpoint;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+
+import java.io.IOException;
+
+/**
+ * USB Mass Storage over Bulk-Only Transport, in userspace.
+ *
+ * Android does not mount an NTFS disk and MIUI often refuses even FAT ones, so the app
+ * talks SCSI to the drive itself: CBW out, data phase, CSW back. Read-only: the only
+ * data-phase command it ever sends is READ(10)/READ(16).
+ */
+public final class UsbMassStorage {
+    private static final int TIMEOUT_MS = 15000;
+    private static final int CBW_SIZE = 31;
+    private static final int CSW_SIZE = 13;
+    private static final long CBW_SIGNATURE = 0x43425355L;
+    private static final long CSW_SIGNATURE = 0x53425355L;
+
+    private final UsbDeviceConnection conn;
+    private final UsbInterface iface;
+    private final UsbEndpoint in;
+    private final UsbEndpoint out;
+    private final int lun;
+    private final byte[] csw = new byte[CSW_SIZE];
+    private int tag = 1;
+    private int blockSize = 512;
+    private long blocks;
+    private String model = "";
+    private int maxTransfer = 64 * 1024;
+    private boolean inSense;
+
+    private UsbMassStorage(UsbDeviceConnection conn, UsbInterface iface, UsbEndpoint in, UsbEndpoint out, int lun) {
+        this.conn = conn;
+        this.iface = iface;
+        this.in = in;
+        this.out = out;
+        this.lun = lun;
+    }
+
+    public static boolean isMassStorage(UsbDevice device) {
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            if (device.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static UsbMassStorage open(UsbManager manager, UsbDevice device) throws IOException {
+        UsbInterface ms = null;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface it = device.getInterface(i);
+            if (it.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                ms = it;
+                break;
+            }
+        }
+        if (ms == null) {
+            throw new IOException("the attached device is not a mass storage device");
+        }
+        UsbEndpoint epIn = null;
+        UsbEndpoint epOut = null;
+        for (int i = 0; i < ms.getEndpointCount(); i++) {
+            UsbEndpoint ep = ms.getEndpoint(i);
+            if (ep.getType() != UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                continue;
+            }
+            if (ep.getDirection() == UsbConstants.USB_DIR_IN) {
+                epIn = ep;
+            } else {
+                epOut = ep;
+            }
+        }
+        if (epIn == null || epOut == null) {
+            throw new IOException("the drive exposes no bulk endpoints");
+        }
+        UsbDeviceConnection connection = manager.openDevice(device);
+        if (connection == null) {
+            throw new IOException("Android refused to open the USB device");
+        }
+        if (!connection.claimInterface(ms, true)) {
+            connection.close();
+            throw new IOException("could not claim the USB interface");
+        }
+        UsbMassStorage storage = new UsbMassStorage(connection, ms, epIn, epOut, 0);
+        try {
+            storage.init();
+        } catch (IOException e) {
+            storage.close();
+            throw e;
+        }
+        return storage;
+    }
+
+    private void init() throws IOException {
+        byte[] inquiry = new byte[36];
+        if (command(new byte[]{0x12, 0, 0, 0, 36, 0}, 36, true, inquiry, 0)) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 8; i < 36; i++) {
+                char c = (char) (inquiry[i] & 0xFF);
+                if (c >= 32 && c < 127) {
+                    sb.append(c);
+                }
+            }
+            model = sb.toString().trim();
+        }
+        // a spinning disk can take several seconds before it answers
+        boolean ready = false;
+        for (int attempt = 0; attempt < 12 && !ready; attempt++) {
+            ready = command(new byte[]{0x00, 0, 0, 0, 0, 0}, 0, false, null, 0);
+            if (!ready) {
+                sleep(400);
+            }
+        }
+        if (!ready) {
+            throw new IOException("the drive never became ready");
+        }
+        byte[] capacity = new byte[8];
+        if (!command(new byte[]{0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 8, true, capacity, 0)) {
+            throw new IOException("could not read the drive capacity");
+        }
+        long lastLba = be32(capacity, 0);
+        int blockLength = (int) be32(capacity, 4);
+        blocks = lastLba + 1;
+        if (blockLength == 512 || blockLength == 4096 || blockLength == 2048 || blockLength == 1024) {
+            blockSize = blockLength;
+        }
+        if (blocks <= 0) {
+            throw new IOException("the drive reports no capacity");
+        }
+    }
+
+    public int blockSize() {
+        return blockSize;
+    }
+
+    public long blockCount() {
+        return blocks;
+    }
+
+    public String model() {
+        return model;
+    }
+
+    public void read(long lba, byte[] dst, int dstOffset, int length) throws IOException {
+        int bs = blockSize;
+        if (length % bs != 0) {
+            throw new IOException("unaligned read");
+        }
+        int totalBlocks = length / bs;
+        int done = 0;
+        while (done < totalBlocks) {
+            int chunk = Math.min(totalBlocks - done, Math.max(1, maxTransfer / bs));
+            int bytes = chunk * bs;
+            try {
+                readOnce(lba + done, chunk, dst, dstOffset + done * bs, bytes);
+            } catch (IOException e) {
+                if (maxTransfer > 8 * 1024) {
+                    // some bridges cannot take a large transfer; shrink and try the same chunk
+                    maxTransfer /= 2;
+                    continue;
+                }
+                throw e;
+            }
+            done += chunk;
+        }
+    }
+
+    private void readOnce(long lba, int count, byte[] dst, int offset, int bytes) throws IOException {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            byte[] cb;
+            if (lba > 0xFFFFFFFFL) {
+                cb = new byte[16];
+                cb[0] = (byte) 0x88;
+                putBe32(cb, 2, lba >>> 32);
+                putBe32(cb, 6, lba & 0xFFFFFFFFL);
+                putBe32(cb, 10, count);
+            } else {
+                cb = new byte[10];
+                cb[0] = (byte) 0x28;
+                putBe32(cb, 2, lba);
+                cb[7] = (byte) ((count >> 8) & 0xFF);
+                cb[8] = (byte) (count & 0xFF);
+            }
+            if (command(cb, bytes, true, dst, offset)) {
+                return;
+            }
+            // unit attention / becoming ready: the drive clears it after one report
+            sleep(120);
+        }
+        throw new IOException("the drive could not read sector " + lba);
+    }
+
+    private boolean command(byte[] cb, int dataLength, boolean dataIn, byte[] data, int dataOffset)
+            throws IOException {
+        byte[] cbw = new byte[CBW_SIZE];
+        putLe32(cbw, 0, CBW_SIGNATURE);
+        putLe32(cbw, 4, tag++);
+        putLe32(cbw, 8, dataLength);
+        cbw[12] = (byte) (dataIn ? 0x80 : 0x00);
+        cbw[13] = (byte) lun;
+        cbw[14] = (byte) cb.length;
+        System.arraycopy(cb, 0, cbw, 15, Math.min(cb.length, 16));
+
+        if (bulkOut(cbw, 0, CBW_SIZE) != CBW_SIZE) {
+            throw new IOException("the drive did not accept the command");
+        }
+        if (dataLength > 0) {
+            if (dataIn) {
+                int got = bulkIn(data, dataOffset, dataLength);
+                if (got != dataLength) {
+                    throw new IOException("short read from the drive (" + got + "/" + dataLength + ")");
+                }
+            } else if (bulkOut(data, dataOffset, dataLength) != dataLength) {
+                throw new IOException("short write to the drive");
+            }
+        }
+        if (bulkIn(csw, 0, CSW_SIZE) != CSW_SIZE) {
+            throw new IOException("the drive sent no status");
+        }
+        if (u32(csw, 0) != CSW_SIGNATURE) {
+            throw new IOException("bad status signature from the drive");
+        }
+        int status = csw[12] & 0xFF;
+        if (status == 0) {
+            return true;
+        }
+        if (status == 2) {
+            // phase error: reset the interface and let the caller retry
+            clearHalt(in);
+            clearHalt(out);
+            return false;
+        }
+        return senseSaysRetry();
+    }
+
+    private boolean senseSaysRetry() throws IOException {
+        if (inSense) {
+            return false;
+        }
+        inSense = true;
+        try {
+            byte[] sense = new byte[18];
+            boolean ok = command(new byte[]{0x03, 0, 0, 0, 18, 0}, 18, true, sense, 0);
+            if (!ok) {
+                return false;
+            }
+            int key = sense[2] & 0x0F;
+            int asc = sense[12] & 0xFF;
+            if (key == 6) {
+                return true; // unit attention
+            }
+            if (key == 2) {
+                return true; // not ready yet, still spinning up
+            }
+            if (key == 3) {
+                return false; // medium error: retrying the same sector is pointless
+            }
+            return asc == 0x28 || asc == 0x29;
+        } finally {
+            inSense = false;
+        }
+    }
+
+    private int bulkIn(byte[] buf, int offset, int length) {
+        int total = 0;
+        while (total < length) {
+            int n = conn.bulkTransfer(in, buf, offset + total, length - total, TIMEOUT_MS);
+            if (n <= 0) {
+                break;
+            }
+            total += n;
+        }
+        return total;
+    }
+
+    private int bulkOut(byte[] buf, int offset, int length) {
+        int total = 0;
+        while (total < length) {
+            int n = conn.bulkTransfer(out, buf, offset + total, length - total, TIMEOUT_MS);
+            if (n <= 0) {
+                break;
+            }
+            total += n;
+        }
+        return total;
+    }
+
+    private void clearHalt(UsbEndpoint ep) {
+        try {
+            conn.controlTransfer(0x02, 0x01, 0x00, ep.getAddress(), null, 0, 1000);
+        } catch (RuntimeException ignored) {
+            // best effort
+        }
+    }
+
+    public void close() {
+        try {
+            conn.releaseInterface(iface);
+        } catch (RuntimeException ignored) {
+            // already gone
+        }
+        try {
+            conn.close();
+        } catch (RuntimeException ignored) {
+            // already gone
+        }
+    }
+
+    private static void sleep(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static void putLe32(byte[] b, int o, long v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >> 8) & 0xFF);
+        b[o + 2] = (byte) ((v >> 16) & 0xFF);
+        b[o + 3] = (byte) ((v >> 24) & 0xFF);
+    }
+
+    private static void putBe32(byte[] b, int o, long v) {
+        b[o] = (byte) ((v >> 24) & 0xFF);
+        b[o + 1] = (byte) ((v >> 16) & 0xFF);
+        b[o + 2] = (byte) ((v >> 8) & 0xFF);
+        b[o + 3] = (byte) (v & 0xFF);
+    }
+
+    private static long u32(byte[] b, int o) {
+        return ((long) (b[o] & 0xFF)) | ((long) (b[o + 1] & 0xFF) << 8)
+                | ((long) (b[o + 2] & 0xFF) << 16) | ((long) (b[o + 3] & 0xFF) << 24);
+    }
+
+    private static long be32(byte[] b, int o) {
+        return ((long) (b[o] & 0xFF) << 24) | ((long) (b[o + 1] & 0xFF) << 16)
+                | ((long) (b[o + 2] & 0xFF) << 8) | ((long) (b[o + 3] & 0xFF));
+    }
+}
