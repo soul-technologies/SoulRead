@@ -175,7 +175,9 @@ public final class ExFatFs implements WritableFs {
         while (i + 32 <= data.length) {
             int type = data[i] & 0xFF;
             if (type == 0x00) {
-                break;
+                // a free slot, not the end: a folder that grew has zeros before later entries
+                i += 32;
+                continue;
             }
             if (type != 0x85) {
                 i += 32;
@@ -214,7 +216,9 @@ public final class ExFatFs implements WritableFs {
             boolean isDir = (attr & 0x10) != 0;
             long size = isDir ? 0 : Math.min(dataLength, Long.MAX_VALUE);
             int entryFlags = noFatChain ? 2 : 0;
-            out.add(new FsEntry(entryName, isDir, size, exfatTime(modified), firstCluster, entryFlags));
+            FsEntry listed = new FsEntry(entryName, isDir, size, exfatTime(modified), firstCluster, entryFlags);
+            listed.parent = dir;
+            out.add(listed);
             if (validLength > dataLength) {
                 // the copy reads dataLength bytes; anything past validLength is undefined
             }
@@ -452,23 +456,35 @@ public final class ExFatFs implements WritableFs {
         return upcase[c];
     }
 
+    /**
+     * The exFAT name hash, byte by byte: rotate, add the low byte of the upcased character,
+     * rotate, add the high byte. This is the form the kernel, mkfs.exfat and fsck.exfat all
+     * agree on, and a file whose hash does not match cannot be opened by name.
+     */
     private int nameHash(String name) {
         int hash = 0;
         for (int i = 0; i < name.length(); i++) {
-            hash = ((hash << 15) | (hash >>> 1)) + upcaseOf(name.charAt(i));
+            int c = upcaseOf(name.charAt(i));
+            hash = ((hash << 15) | (hash >>> 1)) + (c & 0xFF);
+            hash &= 0xFFFF;
+            hash = ((hash << 15) | (hash >>> 1)) + ((c >>> 8) & 0xFF);
             hash &= 0xFFFF;
         }
         return hash;
     }
 
     private static int setChecksum(byte[] entries, int count) {
+        return setChecksumAt(entries, 0, count);
+    }
+
+    private static int setChecksumAt(byte[] entries, int at, int count) {
         int sum = 0;
         for (int e = 0; e < count; e++) {
             for (int i = 0; i < 32; i++) {
                 if (e == 0 && (i == 2 || i == 3)) {
                     continue;
                 }
-                sum = ((sum << 15) | (sum >>> 1)) + (entries[e * 32 + i] & 0xFF);
+                sum = ((sum << 15) | (sum >>> 1)) + (entries[at + e * 32 + i] & 0xFF);
                 sum &= 0xFFFF;
             }
         }
@@ -535,8 +551,10 @@ public final class ExFatFs implements WritableFs {
     private void addEntrySet(FsEntry dir, byte[] entries) throws IOException {
         long start = dir == null ? rootCluster : dir.id;
         byte[] data = readDirectory(start);
+        boolean grew = false;
         int at = findFreeSlots(data, entries.length / 32);
         if (at < 0) {
+            grew = true;
             long last = start;
             java.util.List<Long> chain = chain(start);
             if (!chain.isEmpty()) {
@@ -555,12 +573,21 @@ public final class ExFatFs implements WritableFs {
         for (int i = 0; i < chain.size(); i++) {
             dev.write(clusterToSector(chain.get(i)), data, i * clusterSize, clusterSize);
         }
+        if (grew) {
+            // a folder that grew has to say so in the entry that points at it
+            setDirectorySize(dir, (long) chain.size() * clusterSize);
+        }
     }
 
     private int findFreeSlots(byte[] data, int slots) {
         int run = 0;
         int start = -1;
         for (int off = 0; off + 32 <= data.length; off += 32) {
+            if (off % clusterSize == 0) {
+                // an entry set must sit inside one cluster so it can be written in one go
+                run = 0;
+                start = -1;
+            }
             int type = data[off] & 0xFF;
             if ((type & 0x80) == 0) {
                 if (run == 0) {
@@ -576,6 +603,41 @@ public final class ExFatFs implements WritableFs {
             }
         }
         return -1;
+    }
+
+    /** Rewrites the size of a folder in the entry that points at it, checksum included. */
+    private void setDirectorySize(FsEntry dir, long newSize) throws IOException {
+        if (dir == null) {
+            return;
+        }
+        long parentStart = dir.parent == null ? rootCluster : dir.parent.id;
+        java.util.List<Long> clusters = chain(parentStart);
+        byte[] data = readDirectory(parentStart);
+        int i = 0;
+        while (i + 64 <= data.length) {
+            int type = data[i] & 0xFF;
+            if (type != 0x85) {
+                i += 32;
+                continue;
+            }
+            int secondary = data[i + 1] & 0xFF;
+            int setBytes = (1 + secondary) * 32;
+            int stream = i + 32;
+            if (stream + 32 <= data.length && (data[stream] & 0xFF) == 0xC0
+                    && Bytes.u32(data, stream + 20) == dir.id) {
+                put64(data, stream + 8, newSize);
+                put64(data, stream + 24, newSize);
+                int sum = setChecksumAt(data, i, 1 + secondary);
+                data[i + 2] = (byte) (sum & 0xFF);
+                data[i + 3] = (byte) ((sum >> 8) & 0xFF);
+                int index = i / clusterSize;
+                if (index < clusters.size()) {
+                    dev.write(clusterToSector(clusters.get(index)), data, index * clusterSize, clusterSize);
+                }
+                return;
+            }
+            i += setBytes;
+        }
     }
 
     private void setNext(long cluster, long next) throws IOException {
@@ -598,7 +660,9 @@ public final class ExFatFs implements WritableFs {
         long first = clusters == 0 ? 0 : allocRun(clusters);
         byte[] entries = buildEntrySet(name, false, first, size);
         addEntrySet(dir, entries);
-        return new FsEntry(name, false, size, System.currentTimeMillis(), first, 2);
+        FsEntry entry = new FsEntry(name, false, size, System.currentTimeMillis(), first, 2);
+        entry.parent = dir;
+        return entry;
     }
 
     public FsEntry createDirectory(FsEntry dir, String name) throws IOException {
@@ -609,7 +673,9 @@ public final class ExFatFs implements WritableFs {
         setNext(cluster, -1);
         byte[] entries = buildEntrySet(name, true, cluster, clusterSize);
         addEntrySet(dir, entries);
-        return new FsEntry(name, true, 0, System.currentTimeMillis(), cluster);
+        FsEntry entry = new FsEntry(name, true, clusterSize, System.currentTimeMillis(), cluster);
+        entry.parent = dir;
+        return entry;
     }
 
     public java.io.OutputStream openWrite(FsEntry file) throws IOException {
@@ -664,7 +730,7 @@ public final class ExFatFs implements WritableFs {
         for (int off = 0; off + 32 <= data.length; off += 32) {
             int type = data[off] & 0xFF;
             if (type == 0x00) {
-                break;
+                continue;
             }
             if (type != 0x85) {
                 continue;

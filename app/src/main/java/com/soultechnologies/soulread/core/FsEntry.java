@@ -10,6 +10,12 @@ public final class FsEntry {
     public final long id;
     /** Filesystem specific. exFAT uses bit 1 for "clusters are contiguous" (NoFatChain). */
     public final int flags;
+    /**
+     * The folder this entry was listed from, when a writer needs to go back and change the
+     * entry itself (a folder that grows has to have its size updated where it lives).
+     * Null means the volume root.
+     */
+    public FsEntry parent;
 
     public FsEntry(String name, boolean directory, long size, long modifiedMillis, long id) {
         this(name, directory, size, modifiedMillis, id, 0);

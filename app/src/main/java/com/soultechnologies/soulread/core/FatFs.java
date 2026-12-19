@@ -161,7 +161,9 @@ public final class FatFs implements WritableFs {
         for (int off = 0; off + 32 <= data.length; off += 32) {
             int first = data[off] & 0xFF;
             if (first == 0x00) {
-                break;
+                // a free slot, not the end: a folder that grew has zeros before later entries
+                lfn = null;
+                continue;
             }
             if (first == 0xE5) {
                 lfn = null;
@@ -688,7 +690,7 @@ public final class FatFs implements WritableFs {
         for (int off = 0; off + 32 <= dirData.length; off += 32) {
             int first = dirData[off] & 0xFF;
             if (first == 0x00) {
-                return false;
+                continue;
             }
             if (first == 0xE5 || (dirData[off + 11] & 0xFF) == 0x0F) {
                 continue;
@@ -920,7 +922,9 @@ public final class FatFs implements WritableFs {
         for (int off = 0; off + 32 <= data.length; off += 32) {
             int first = data[off] & 0xFF;
             if (first == 0x00) {
-                break;
+                lfn = null;
+                lfnStart = -1;
+                continue;
             }
             if (first == 0xE5) {
                 lfn = null;

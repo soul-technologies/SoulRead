@@ -109,6 +109,22 @@ run_case() { # name scheme fs size_mb label volindex
   echo "== $name: what the kernel sees"
   mount -o "$opts" "$img" "$MNT"
   manifest "$MNT" "$vol" "$WORK/$name.actual"
+  # opening a file by name makes the kernel look it up by the name hash, which a
+  # listing does not: this catches a wrong hash that readdir would hide
+  for probe in "many/file-043.txt" "hello.txt" "docs/deep/notes.md"; do
+    if [ ! -f "$MNT/$probe" ]; then
+      echo "FAILED $name: the kernel cannot open $probe by name"
+      umount "$MNT"
+      exit 1
+    fi
+    want=$(awk -F'|' -v p="$probe" '$1 == "F" && $5 == p { print $4 }' "$WORK/$name.expected")
+    got=$(md5sum "$MNT/$probe" | cut -d' ' -f1)
+    if [ -n "$want" ] && [ "$want" != "$got" ]; then
+      echo "FAILED $name: $probe opened by name but the bytes differ"
+      umount "$MNT"
+      exit 1
+    fi
+  done
   umount "$MNT"
 
   if ! diff -u "$WORK/$name.expected" "$WORK/$name.actual" > "$WORK/$name.diff"; then
