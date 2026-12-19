@@ -98,18 +98,18 @@ run_case() { # name scheme fs size_mb label volindex
     cat "$WORK/$name.err"
     head -40 "$WORK/$name.actual"
     FAILURES=$((FAILURES + 1))
-    rm -f "$img"
+    [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
     return 0
   fi
   if ! diff -u "$WORK/$name.expected" "$WORK/$name.actual" > "$WORK/$name.diff"; then
     echo "FAILED $name: the listing does not match the filesystem"
     head -60 "$WORK/$name.diff"
     FAILURES=$((FAILURES + 1))
-    rm -f "$img"
+    [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
     return 0
   fi
   echo "OK $name ($(wc -l < "$WORK/$name.expected") entries match, every file hashed)"
-  rm -f "$img"
+  [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
 }
 
 FAILURES=0
