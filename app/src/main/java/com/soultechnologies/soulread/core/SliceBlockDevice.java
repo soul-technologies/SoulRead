@@ -33,6 +33,19 @@ public final class SliceBlockDevice implements BlockDevice {
     }
 
     @Override
+    public void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+        if (lba < 0 || lba + (length / blockSize()) > blocks) {
+            throw new IOException("write past the end of the partition at sector " + lba);
+        }
+        parent.write(startLba + lba, src, srcOffset, length);
+    }
+
+    @Override
+    public boolean writable() {
+        return parent.writable();
+    }
+
+    @Override
     public void close() {
         // the parent owns the device
     }

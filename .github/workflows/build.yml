@@ -44,6 +44,9 @@ jobs:
           KEEP_IMAGES: "1"
         run: sudo --preserve-env=PATH,JAVA_HOME,KEEP_IMAGES bash scripts/image-tests.sh
 
+      - name: write tests
+        run: sudo --preserve-env=PATH,JAVA_HOME bash scripts/write-tests.sh
+
       - name: keep the images for debugging
         if: always()
         uses: actions/upload-artifact@v4

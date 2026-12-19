@@ -15,6 +15,19 @@ public interface BlockDevice extends Closeable {
 
     void read(long lba, byte[] dst, int dstOffset, int length) throws IOException;
 
+    /**
+     * Writes sectors. A device that cannot write leaves this alone, and the filesystem
+     * layer then refuses to open it for writing.
+     */
+    default void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+        throw new IOException("this device is read-only");
+    }
+
+    /** True when {@link #write} does something. */
+    default boolean writable() {
+        return false;
+    }
+
     @Override
     void close() throws IOException;
 }

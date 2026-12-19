@@ -17,8 +17,8 @@ mkdir -p "$WORK" "$MNT"
 
 echo "== compiling the readers and the test harness"
 rm -rf "$CORE"
-javac -d "$CORE" --release 11 $(find "$ROOT/app/src/main/java/com/soultechnologies/soulread/core" -name '*.java')
-javac -d "$CORE" -cp "$CORE" --release 11 "$ROOT/tools/SelfTest.java"
+javac -encoding UTF-8 -d "$CORE" --release 11 $(find "$ROOT/app/src/main/java/com/soultechnologies/soulread/core" -name '*.java')
+javac -encoding UTF-8 -d "$CORE" -cp "$CORE" --release 11 "$ROOT/tools/SelfTest.java"
 
 mkfs_for() { # $1 fs, $2 label, $3 image
   case "$1" in

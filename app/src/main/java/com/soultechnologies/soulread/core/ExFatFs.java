@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Read-only exFAT. */
-public final class ExFatFs implements Fs {
+public final class ExFatFs implements WritableFs {
     private static final int MAX_DIRECTORY_BYTES = 32 * 1024 * 1024;
 
     private final BlockDevice dev;
@@ -247,6 +247,469 @@ public final class ExFatFs implements Fs {
             throw new IOException("cannot open a directory as a file: " + file.name);
         }
         return new ExFatInputStream(this, file.id, file.size, (file.flags & 2) == 0);
+    }
+
+
+    // ---------------------------------------------------------------- writing
+
+    private long bitmapStartCluster = -1;
+    private long bitmapLength;
+    private java.util.List<Long> bitmapClusters;
+    private int[] upcase;
+    private long freeHint = 2;
+
+    public boolean writable() {
+        return dev.writable();
+    }
+
+    public String writeRefusal() {
+        return dev.writable() ? null : "the drive is open read-only";
+    }
+
+    /** Reads the allocation bitmap's location and the upcase table the name hash needs. */
+    private void loadWriteStructures() throws IOException {
+        if (bitmapClusters != null) {
+            return;
+        }
+        byte[] root = readDirectory(rootCluster);
+        bitmapStartCluster = -1;
+        long upcaseCluster = -1;
+        long upcaseLength = 0;
+        for (int i = 0; i + 32 <= root.length; i += 32) {
+            int type = root[i] & 0xFF;
+            if (type == 0x81 && bitmapStartCluster < 0) {
+                bitmapStartCluster = Bytes.u32(root, i + 20);
+                bitmapLength = Bytes.u64(root, i + 24);
+            } else if (type == 0x82 && upcaseCluster < 0) {
+                upcaseCluster = Bytes.u32(root, i + 20);
+                upcaseLength = Bytes.u64(root, i + 24);
+            }
+        }
+        if (bitmapStartCluster < 2) {
+            throw new IOException("this exFAT volume has no allocation bitmap");
+        }
+        bitmapClusters = chain(bitmapStartCluster);
+        if (upcaseCluster >= 2) {
+            upcase = loadUpcase(upcaseCluster, upcaseLength);
+        }
+    }
+
+    private int[] loadUpcase(long startCluster, long length) throws IOException {
+        byte[] raw = readStream(startCluster, (int) Math.min(length, 128 * 1024));
+        int[] table = new int[65536];
+        int index = 0;
+        for (int c = 0; c < 65536 && index + 1 < raw.length / 2; c++) {
+            int v = Bytes.u16(raw, index * 2);
+            index++;
+            if (v == 0xFFFF && index + 1 < raw.length / 2) {
+                int count = Bytes.u16(raw, index * 2);
+                index++;
+                for (int k = 0; k < count && c < 65536; k++, c++) {
+                    table[c] = c;
+                }
+                c--;
+            } else {
+                table[c] = v;
+            }
+        }
+        return table;
+    }
+
+    private byte[] readStream(long startCluster, int length) throws IOException {
+        byte[] out = new byte[length];
+        int done = 0;
+        for (long c : chain(startCluster)) {
+            if (done >= length) {
+                break;
+            }
+            byte[] buf = new byte[clusterSize];
+            dev.read(clusterToSector(c), buf, 0, clusterSize);
+            int n = Math.min(clusterSize, length - done);
+            System.arraycopy(buf, 0, out, done, n);
+            done += n;
+        }
+        return out;
+    }
+
+    private boolean bitGet(long clusterIndex) throws IOException {
+        long bit = clusterIndex - 2;
+        long byteOffset = bit / 8;
+        byte[] b = bitmapByte(byteOffset, 1);
+        return (b[0] & (1 << (bit % 8))) != 0;
+    }
+
+    private void bitSet(long clusterIndex, boolean value) throws IOException {
+        long bit = clusterIndex - 2;
+        long byteOffset = bit / 8;
+        byte[] b = bitmapByte(byteOffset, 1);
+        if (value) {
+            b[0] |= (byte) (1 << (bit % 8));
+        } else {
+            b[0] &= (byte) ~(1 << (bit % 8));
+        }
+        writeBitmapByte(byteOffset, b);
+    }
+
+    private byte[] bitmapByte(long offset, int length) throws IOException {
+        byte[] out = new byte[length];
+        long clusterIndex = offset / clusterSize;
+        int within = (int) (offset % clusterSize);
+        int done = 0;
+        while (done < length) {
+            if (clusterIndex >= bitmapClusters.size()) {
+                throw new IOException("the allocation bitmap is shorter than the volume");
+            }
+            byte[] buf = new byte[clusterSize];
+            dev.read(clusterToSector(bitmapClusters.get((int) clusterIndex)), buf, 0, clusterSize);
+            int n = Math.min(length - done, clusterSize - within);
+            System.arraycopy(buf, within, out, done, n);
+            done += n;
+            within = 0;
+            clusterIndex++;
+        }
+        return out;
+    }
+
+    private void writeBitmapByte(long offset, byte[] data) throws IOException {
+        long clusterIndex = offset / clusterSize;
+        int within = (int) (offset % clusterSize);
+        if (clusterIndex >= bitmapClusters.size()) {
+            throw new IOException("the allocation bitmap is shorter than the volume");
+        }
+        long sector = clusterToSector(bitmapClusters.get((int) clusterIndex)) + within / bytesPerSector;
+        int inSector = within % bytesPerSector;
+        byte[] buf = new byte[bytesPerSector];
+        dev.read(sector, buf, 0, bytesPerSector);
+        buf[inSector] = data[0];
+        dev.write(sector, buf, 0, bytesPerSector);
+    }
+
+    /** Finds a run of free clusters and marks it used. */
+    private long allocRun(long count) throws IOException {
+        loadWriteStructures();
+        long total = clusterCount + 2;
+        long runStart = -1;
+        long runLength = 0;
+        for (long c = Math.max(2, freeHint); c < total; c++) {
+            if (bitGet(c)) {
+                runStart = -1;
+                runLength = 0;
+                continue;
+            }
+            if (runStart < 0) {
+                runStart = c;
+            }
+            runLength++;
+            if (runLength >= count) {
+                for (long k = 0; k < count; k++) {
+                    bitSet(runStart + k, true);
+                    zeroClusterEx(runStart + k);
+                }
+                freeHint = runStart + count;
+                return runStart;
+            }
+        }
+        // one more pass from the start, in case the free space is below the hint
+        runStart = -1;
+        runLength = 0;
+        for (long c = 2; c < Math.max(2, freeHint); c++) {
+            if (bitGet(c)) {
+                runStart = -1;
+                runLength = 0;
+                continue;
+            }
+            if (runStart < 0) {
+                runStart = c;
+            }
+            runLength++;
+            if (runLength >= count) {
+                for (long k = 0; k < count; k++) {
+                    bitSet(runStart + k, true);
+                    zeroClusterEx(runStart + k);
+                }
+                return runStart;
+            }
+        }
+        throw new IOException("the drive has no free space for " + count + " clusters");
+    }
+
+    private void zeroClusterEx(long cluster) throws IOException {
+        byte[] zeros = new byte[clusterSize];
+        dev.write(clusterToSector(cluster), zeros, 0, clusterSize);
+    }
+
+    private void freeRun(long startCluster, long count) throws IOException {
+        loadWriteStructures();
+        for (long k = 0; k < count; k++) {
+            bitSet(startCluster + k, false);
+        }
+    }
+
+    private int upcaseOf(int c) {
+        if (upcase == null || c < 0 || c > 0xFFFF) {
+            return c;
+        }
+        return upcase[c];
+    }
+
+    private int nameHash(String name) {
+        int hash = 0;
+        for (int i = 0; i < name.length(); i++) {
+            hash = ((hash << 15) | (hash >>> 1)) + upcaseOf(name.charAt(i));
+            hash &= 0xFFFF;
+        }
+        return hash;
+    }
+
+    private static int setChecksum(byte[] entries, int count) {
+        int sum = 0;
+        for (int e = 0; e < count; e++) {
+            for (int i = 0; i < 32; i++) {
+                if (e == 0 && (i == 2 || i == 3)) {
+                    continue;
+                }
+                sum = ((sum << 15) | (sum >>> 1)) + (entries[e * 32 + i] & 0xFF);
+                sum &= 0xFFFF;
+            }
+        }
+        return sum;
+    }
+
+    private byte[] buildEntrySet(String name, boolean directory, long firstCluster, long size) {
+        int nameEntries = (name.length() + 14) / 15;
+        byte[] out = new byte[(2 + nameEntries) * 32];
+        int secondary = 1 + nameEntries;
+        out[0] = (byte) 0x85;
+        out[1] = (byte) secondary;
+        out[4] = (byte) (directory ? 0x10 : 0x20);
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        int packed = ((c.get(java.util.Calendar.SECOND) / 2) & 0x1F)
+                | ((c.get(java.util.Calendar.MINUTE) & 0x3F) << 5)
+                | ((c.get(java.util.Calendar.HOUR_OF_DAY) & 0x1F) << 11)
+                | ((c.get(java.util.Calendar.DAY_OF_MONTH) & 0x1F) << 16)
+                | (((c.get(java.util.Calendar.MONTH) + 1) & 0x0F) << 21)
+                | (((c.get(java.util.Calendar.YEAR) - 1980) & 0x7F) << 25);
+        put32(out, 8, packed);
+        put32(out, 12, packed);
+        put32(out, 16, packed);
+
+        int stream = 32;
+        out[stream] = (byte) 0xC0;
+        out[stream + 1] = (byte) (directory ? 0x01 : 0x03);
+        out[stream + 3] = (byte) (name.length() & 0xFF);
+        int hash = nameHash(name);
+        out[stream + 4] = (byte) (hash & 0xFF);
+        out[stream + 5] = (byte) ((hash >> 8) & 0xFF);
+        put64(out, stream + 8, size);
+        put32(out, stream + 20, firstCluster);
+        put64(out, stream + 24, size);
+
+        for (int e = 0; e < nameEntries; e++) {
+            int at = (2 + e) * 32;
+            out[at] = (byte) 0xC1;
+            for (int i = 0; i < 15; i++) {
+                int idx = e * 15 + i;
+                char ch = idx < name.length() ? name.charAt(idx) : 0;
+                out[at + 2 + i * 2] = (byte) (ch & 0xFF);
+                out[at + 3 + i * 2] = (byte) ((ch >> 8) & 0xFF);
+            }
+        }
+        int sum = setChecksum(out, 2 + nameEntries);
+        out[2] = (byte) (sum & 0xFF);
+        out[3] = (byte) ((sum >> 8) & 0xFF);
+        return out;
+    }
+
+    private static void put32(byte[] b, int o, long v) {
+        b[o] = (byte) (v & 0xFF);
+        b[o + 1] = (byte) ((v >> 8) & 0xFF);
+        b[o + 2] = (byte) ((v >> 16) & 0xFF);
+        b[o + 3] = (byte) ((v >> 24) & 0xFF);
+    }
+
+    private static void put64(byte[] b, int o, long v) {
+        put32(b, o, v);
+        put32(b, o + 4, v >>> 32);
+    }
+
+    private void addEntrySet(FsEntry dir, byte[] entries) throws IOException {
+        long start = dir == null ? rootCluster : dir.id;
+        byte[] data = readDirectory(start);
+        int at = findFreeSlots(data, entries.length / 32);
+        if (at < 0) {
+            long last = start;
+            java.util.List<Long> chain = chain(start);
+            if (!chain.isEmpty()) {
+                last = chain.get(chain.size() - 1);
+            }
+            long extra = allocRun(1);
+            setNext(last, extra);
+            setNext(extra, -1);
+            byte[] grown = new byte[data.length + clusterSize];
+            System.arraycopy(data, 0, grown, 0, data.length);
+            data = grown;
+            at = data.length - clusterSize;
+        }
+        System.arraycopy(entries, 0, data, at, entries.length);
+        java.util.List<Long> chain = chain(start);
+        for (int i = 0; i < chain.size(); i++) {
+            dev.write(clusterToSector(chain.get(i)), data, i * clusterSize, clusterSize);
+        }
+    }
+
+    private int findFreeSlots(byte[] data, int slots) {
+        int run = 0;
+        int start = -1;
+        for (int off = 0; off + 32 <= data.length; off += 32) {
+            int type = data[off] & 0xFF;
+            if ((type & 0x80) == 0) {
+                if (run == 0) {
+                    start = off;
+                }
+                run++;
+                if (run >= slots) {
+                    return start;
+                }
+            } else {
+                run = 0;
+                start = -1;
+            }
+        }
+        return -1;
+    }
+
+    private void setNext(long cluster, long next) throws IOException {
+        long byteOffset = fatOffsetSector * bytesPerSector + cluster * 4L;
+        long sector = byteOffset / bytesPerSector;
+        int within = (int) (byteOffset % bytesPerSector);
+        byte[] buf = new byte[bytesPerSector];
+        dev.read(sector, buf, 0, bytesPerSector);
+        long value = next < 0 ? 0xFFFFFFFFL : next;
+        put32(buf, within, value);
+        dev.write(sector, buf, 0, bytesPerSector);
+        fatCache.clear();
+    }
+
+    public FsEntry createFile(FsEntry dir, String name, long size) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        long clusters = size == 0 ? 0 : (size + clusterSize - 1) / clusterSize;
+        long first = clusters == 0 ? 0 : allocRun(clusters);
+        byte[] entries = buildEntrySet(name, false, first, size);
+        addEntrySet(dir, entries);
+        return new FsEntry(name, false, size, System.currentTimeMillis(), first, 2);
+    }
+
+    public FsEntry createDirectory(FsEntry dir, String name) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        long cluster = allocRun(1);
+        setNext(cluster, -1);
+        byte[] entries = buildEntrySet(name, true, cluster, clusterSize);
+        addEntrySet(dir, entries);
+        return new FsEntry(name, true, 0, System.currentTimeMillis(), cluster);
+    }
+
+    public java.io.OutputStream openWrite(FsEntry file) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        final long first = file.id;
+        return new java.io.OutputStream() {
+            private long position;
+            private final byte[] one = new byte[clusterSize];
+
+            @Override
+            public void write(int b) throws IOException {
+                write(new byte[]{(byte) b}, 0, 1);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) throws IOException {
+                int done = 0;
+                while (done < len) {
+                    int inCluster = (int) (position % clusterSize);
+                    long cluster = first + position / clusterSize;
+                    if (inCluster == 0) {
+                        java.util.Arrays.fill(one, (byte) 0);
+                        if (position > 0) {
+                            dev.read(clusterToSector(cluster), one, 0, clusterSize);
+                        }
+                    }
+                    int n = Math.min(len - done, clusterSize - inCluster);
+                    System.arraycopy(b, off + done, one, inCluster, n);
+                    if (inCluster + n == clusterSize || done + n == len) {
+                        dev.write(clusterToSector(cluster), one, 0, clusterSize);
+                    }
+                    position += n;
+                    done += n;
+                }
+            }
+        };
+    }
+
+    public void delete(FsEntry dir, FsEntry entry) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        if (entry.directory) {
+            if (!list(entry).isEmpty()) {
+                throw new IOException("the folder is not empty");
+            }
+        }
+        long start = dir == null ? rootCluster : dir.id;
+        byte[] data = readDirectory(start);
+        for (int off = 0; off + 32 <= data.length; off += 32) {
+            int type = data[off] & 0xFF;
+            if (type == 0x00) {
+                break;
+            }
+            if (type != 0x85) {
+                continue;
+            }
+            int secondary = data[off + 1] & 0xFF;
+            StringBuilder name = new StringBuilder();
+            long firstCluster = 0;
+            long size = 0;
+            for (int e = 1; e <= secondary; e++) {
+                int at = off + e * 32;
+                if (at + 32 > data.length) {
+                    break;
+                }
+                int t = data[at] & 0xFF;
+                if (t == 0xC0) {
+                    firstCluster = Bytes.u32(data, at + 20);
+                    size = Bytes.u64(data, at + 24);
+                } else if (t == 0xC1) {
+                    for (int i = 0; i < 15; i++) {
+                        char ch = (char) Bytes.u16(data, at + 2 + i * 2);
+                        if (ch != 0) {
+                            name.append(ch);
+                        }
+                    }
+                }
+            }
+            if (name.toString().equals(entry.name)) {
+                for (int e = 0; e <= secondary; e++) {
+                    int at = off + e * 32;
+                    if (at + 32 <= data.length) {
+                        data[at] = (byte) (data[at] & 0x7F);
+                    }
+                }
+                java.util.List<Long> chain = chain(start);
+                for (int i = 0; i < chain.size(); i++) {
+                    dev.write(clusterToSector(chain.get(i)), data, i * clusterSize, clusterSize);
+                }
+                if (firstCluster >= 2) {
+                    long clusters = entry.directory ? 1 : (size + clusterSize - 1) / clusterSize;
+                    freeRun(firstCluster, clusters);
+                }
+                return;
+            }
+        }
+        throw new IOException("could not find " + entry.name + " to delete it");
     }
 
     /** Streams an exFAT file, contiguous or FAT-chained. */
