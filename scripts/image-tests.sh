@@ -108,7 +108,8 @@ run_case() { # name scheme fs size_mb label volindex
   fi
   if ! diff -u "$WORK/$name.expected" "$WORK/$name.actual" > "$WORK/$name.diff"; then
     echo "FAILED $name: the listing does not match the filesystem"
-    head -60 "$WORK/$name.diff"
+    head -6 "$WORK/$name.err" || true
+    head -40 "$WORK/$name.diff"
     FAILURES=$((FAILURES + 1))
     [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
     return 0
