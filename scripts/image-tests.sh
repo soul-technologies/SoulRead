@@ -76,11 +76,16 @@ run_case() { # name scheme fs size_mb label volindex
     rm -f "$WORK/fs.tmp"
   fi
 
-  if [ "$scheme" = none ]; then
-    mount -o loop "$img" "$MNT"
-  else
-    mount -o loop,offset=1048576 "$img" "$MNT"
+  # vfat and exfat store names in the mount charset; ask for UTF-8 so the names the
+  # kernel writes are the names a phone and Windows would show.
+  local opts="loop"
+  if [ "$scheme" != none ]; then
+    opts="loop,offset=1048576"
   fi
+  case "$fs" in
+    fat32|fat16|exfat) opts="$opts,iocharset=utf8" ;;
+  esac
+  mount -o "$opts" "$img" "$MNT"
   make_tree "$MNT"
   sync
   manifest "$MNT" "$vol" "$WORK/$name.expected"
