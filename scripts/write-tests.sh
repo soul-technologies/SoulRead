@@ -95,7 +95,12 @@ run_case() { # name scheme fs size_mb label volindex
     tail -30 "$WORK/$name.err"
     exit 1
   fi
-  grep -v '^EXPECT|DELETED' "$WORK/$name.expect" | sed 's/^EXPECT|//' | LC_ALL=C sort > "$WORK/$name.expected"
+  # the writer prints what it meant to write; a file it later deleted is meant to be gone
+  awk -F'|' '
+    $1 == "EXPECT" && $2 == "DELETED" { gone[$4] = 1; next }
+    $1 == "EXPECT" && $2 == "D" { if (!($4 in gone)) print "D|" $3 "|" $4 }
+    $1 == "EXPECT" && $2 == "F" { if (!($6 in gone)) print "F|" $3 "|" $4 "|" $5 "|" $6 }
+  ' "$WORK/$name.expect" | LC_ALL=C sort > "$WORK/$name.expected"
 
   echo "== $name: fsck after writing"
   fsck_image "$fs" "$img" "$offset_mb" "$WORK/$name.fsck"

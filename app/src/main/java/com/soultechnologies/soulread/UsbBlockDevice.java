@@ -28,6 +28,21 @@ public final class UsbBlockDevice implements BlockDevice {
     }
 
     @Override
+    public void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+        storage.write(lba, src, srcOffset, length);
+    }
+
+    @Override
+    public boolean writable() {
+        return storage.canWrite();
+    }
+
+    @Override
+    public void flush() throws IOException {
+        storage.flush();
+    }
+
+    @Override
     public void close() {
         storage.close();
     }

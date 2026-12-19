@@ -35,6 +35,7 @@ public final class UsbMassStorage {
     private String model = "";
     private int maxTransfer = 64 * 1024;
     private boolean inSense;
+    private boolean writable = true;
 
     private UsbMassStorage(UsbDeviceConnection conn, UsbInterface iface, UsbEndpoint in, UsbEndpoint out, int lun) {
         this.conn = conn;
@@ -170,6 +171,75 @@ public final class UsbMassStorage {
                 throw e;
             }
             done += chunk;
+        }
+    }
+
+    /** True when the drive accepted a write command; some bridges and locked cards refuse. */
+    public boolean canWrite() {
+        return writable;
+    }
+
+    public void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+        int bs = blockSize;
+        if (length % bs != 0) {
+            throw new IOException("unaligned write");
+        }
+        if (!writable) {
+            throw new IOException("the drive will not take writes (it may be write-protected)");
+        }
+        int totalBlocks = length / bs;
+        int done = 0;
+        while (done < totalBlocks) {
+            int chunk = Math.min(totalBlocks - done, Math.max(1, maxTransfer / bs));
+            int bytes = chunk * bs;
+            try {
+                writeOnce(lba + done, chunk, src, srcOffset + done * bs, bytes);
+            } catch (IOException e) {
+                if (maxTransfer > 8 * 1024) {
+                    maxTransfer /= 2;
+                    continue;
+                }
+                throw e;
+            }
+            done += chunk;
+        }
+    }
+
+    private void writeOnce(long lba, int count, byte[] src, int offset, int bytes) throws IOException {
+        for (int attempt = 0; attempt < 3; attempt++) {
+            byte[] cb;
+            if (lba > 0xFFFFFFFFL) {
+                cb = new byte[16];
+                cb[0] = (byte) 0x8A;
+                putBe32(cb, 2, lba >>> 32);
+                putBe32(cb, 6, lba & 0xFFFFFFFFL);
+                putBe32(cb, 10, count);
+            } else {
+                cb = new byte[10];
+                cb[0] = (byte) 0x2A;
+                putBe32(cb, 2, lba);
+                cb[7] = (byte) ((count >> 8) & 0xFF);
+                cb[8] = (byte) (count & 0xFF);
+            }
+            if (command(cb, bytes, false, src, offset)) {
+                return;
+            }
+            sleep(120);
+        }
+        throw new IOException("the drive could not write sector " + lba);
+    }
+
+    /**
+     * Tells the drive to write its cache to the medium. Without this a pulled cable can
+     * leave the filesystem half-written even though every write command was accepted.
+     */
+    public void flush() throws IOException {
+        byte[] cb = new byte[10];
+        cb[0] = 0x35; // SYNCHRONIZE CACHE (10)
+        if (!command(cb, 0, false, null, 0)) {
+            // some cheap bridges do not implement it; a second one with the immediate bit is worth a try
+            cb[1] = 0x01;
+            command(cb, 0, false, null, 0);
         }
     }
 

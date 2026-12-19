@@ -28,6 +28,10 @@ public interface BlockDevice extends Closeable {
         return false;
     }
 
+    /** Asks the device to push anything it is caching onto the medium. */
+    default void flush() throws IOException {
+    }
+
     @Override
     void close() throws IOException;
 }
