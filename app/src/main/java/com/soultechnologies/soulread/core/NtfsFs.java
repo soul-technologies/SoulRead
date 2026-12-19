@@ -199,7 +199,9 @@ public final class NtfsFs implements Fs {
             }
             if ((entryFlags & 0x02) == 0) {
                 FsEntry e = fileNameEntry(buf, pos + 16, keyLen, fileRef);
-                if (e != null) {
+                // every directory index carries its own "." entry, and the root also
+                // carries NTFS's own files; neither belongs in a file list
+                if (e != null && !e.name.equals(".") && !e.name.equals("..")) {
                     out.add(e);
                 }
             }
@@ -245,6 +247,10 @@ public final class NtfsFs implements Fs {
         long fnFlags = Bytes.u32(buf, keyOff + 56);
         long modified = filetime(Bytes.u64(buf, keyOff + 16));
         String name = Bytes.utf16le(buf, keyOff + 66, nameLength);
+        if (fileRef < 16 && name.startsWith("$")) {
+            // $MFT, $Bitmap, $LogFile and the rest of NTFS's own files
+            return null;
+        }
         boolean isDir = (fnFlags & 0x10000000L) != 0;
         return new FsEntry(name, isDir, realSize, modified, fileRef);
     }
@@ -417,6 +423,7 @@ public final class NtfsFs implements Fs {
     }
 
     static final class Attr {
+        final int offset;
         final int type;
         final boolean nonResident;
         final int flags;
@@ -424,12 +431,14 @@ public final class NtfsFs implements Fs {
         final String name;
         final byte[] value;
         final int valueOffset;
+        final int valueStart;
         final int valueLength;
         final RunList runs;
         final long dataSize;
         final long lowestVcn;
 
         Attr(byte[] raw, int off, int len) {
+            offset = off;
             type = (int) Bytes.u32(raw, off);
             nonResident = (raw[off + 8] & 0xFF) != 0;
             int nameLen = raw[off + 9] & 0xFF;
@@ -442,6 +451,8 @@ public final class NtfsFs implements Fs {
             if (!nonResident) {
                 valueLength = (int) Bytes.u32(raw, off + 16);
                 valueOffset = Bytes.u16(raw, off + 20);
+                // the value offset is counted from the start of the attribute record
+                valueStart = off + valueOffset;
                 value = raw;
                 runs = null;
                 dataSize = valueLength;
@@ -453,13 +464,14 @@ public final class NtfsFs implements Fs {
                 runs = RunList.decode(raw, off + runOff, off + len);
                 value = null;
                 valueOffset = 0;
+                valueStart = 0;
                 valueLength = 0;
             }
         }
 
         byte[] resident() {
             byte[] out = new byte[valueLength];
-            System.arraycopy(value, valueOffset, out, 0, valueLength);
+            System.arraycopy(value, valueStart, out, 0, valueLength);
             return out;
         }
     }
