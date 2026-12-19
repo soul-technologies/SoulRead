@@ -82,6 +82,9 @@ public final class MainActivity extends Activity {
     private RowAdapter adapter;
 
     private UsbDevice device;
+    private UsbDevice pendingDevice;
+    private final StringBuilder diagnostic = new StringBuilder();
+    private Runnable permissionWatchdog;
     private UsbMassStorage storage;
     private BlockDevice blockDevice;
     private final List<VolumeInfo> volumes = new ArrayList<>();
@@ -116,23 +119,31 @@ public final class MainActivity extends Activity {
         public void onReceive(Context context, Intent intent) {
             String action = intent.getAction();
             if (ACTION_USB_PERMISSION.equals(action)) {
+                cancelPermissionWatchdog();
                 UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 boolean granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+                usbNote("permission answer granted=" + granted + " " + usbSummary(d == null ? pendingDevice : d));
                 if (granted) {
                     if (d == null) {
                         d = firstMassStorage();
                     }
                     if (d != null) {
                         connect(d);
+                    } else {
+                        showIdle("الإذن اتوافق، بس الهارد مش موجود. افصل الكابل ووصّله تاني.");
                     }
                 } else {
-                    showIdle("من غير إذن USB مش هقدر أفتح الهارد. اضغط الزر وجرب تاني.");
+                    showIdle("من غير إذن USB مش هقدر أفتح الهارد.\n"
+                            + "اضغط «دوّر على الهارد» وجرب تاني، ولو مفيش نافذة بتظهر خالص "
+                            + "افصل الكابل ووصّله تاني.\n\n" + diagnostic);
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
                 UsbDevice d = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
                 if (d == null || !UsbMassStorage.isMassStorage(d)) {
                     return;
                 }
+                diagnostic.setLength(0);
+                usbNote("attached " + usbSummary(d));
                 if (usb.hasPermission(d)) {
                     connect(d);
                 } else {
@@ -282,9 +293,21 @@ public final class MainActivity extends Activity {
         hintView.setTextSize(14);
         hintView.setGravity(Gravity.CENTER);
         hintView.setLineSpacing(dp(4), 1f);
+        hintView.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                android.content.ClipboardManager clip =
+                        (android.content.ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (clip != null) {
+                    clip.setPrimaryClip(ClipData.newPlainText("Soul Read", hintView.getText()));
+                    toast("اتنسخ. ابعتهولنا في الرسالة.");
+                }
+                return true;
+            }
+        });
         idlePanel.addView(hintView, spaced(0, dp(10)));
         Button scan = new Button(this);
-        scan.setText("دوّر على الهارد");
+        scan.setText("دوّر على الهارد / اطلب الإذن");
         scan.setAllCaps(false);
         scan.setTextColor(BG);
         scan.setBackgroundResource(R.drawable.button_gold);
@@ -417,7 +440,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showAbout() {
-        String text = "Soul Read 1.1.0\n"
+        String text = "Soul Read 1.1.1\n"
                 + "AHMED ADEL / Soul Technologies\n\n"
                 + "بيقرا الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32.\n"
                 + "بينسخ من الهارد للموبايل، وبيرفع من الموبايل للهارد على exFAT و FAT32، "
@@ -429,7 +452,8 @@ public final class MainActivity extends Activity {
                 + "• libaums (Apache-2.0) - تصميم طبقة USB Mass Storage\n"
                 + "• OTGMaster (GPL-3.0) - مرجع لطريقة قراية الهارد من غير روت\n"
                 + "• Microsoft NTFS / exFAT / FAT specification - توثيق صيغ الملفات\n"
-                + "• Android USB Host API - منصة الاتصال بالهارد";
+                + "• Android USB Host API - منصة الاتصال بالهارد"
+                + (diagnostic.length() == 0 ? "" : "\n\nسجل USB:\n" + diagnostic);
         new AlertDialog.Builder(this)
                 .setTitle("عن التطبيق")
                 .setMessage(text)
@@ -520,8 +544,15 @@ public final class MainActivity extends Activity {
 
     private void scanQuietly() {
         UsbDevice d = firstMassStorage();
-        if (d != null && usb.hasPermission(d)) {
+        if (d == null) {
+            return;
+        }
+        usbNote("found on open " + usbSummary(d));
+        if (usb.hasPermission(d)) {
             connect(d);
+        } else {
+            // some ROMs never show the attach dialog; ask here so the app is not left guessing
+            requestPermission(d);
         }
     }
 
@@ -538,15 +569,82 @@ public final class MainActivity extends Activity {
         connect(d);
     }
 
+    /** Records one line of USB history; the whole thing is shown when something fails. */
+    private void usbNote(String line) {
+        diagnostic.append(line).append('\n');
+        if (diagnostic.length() > 4000) {
+            diagnostic.delete(0, diagnostic.length() - 4000);
+        }
+    }
+
+    private String usbSummary(UsbDevice d) {
+        if (d == null) {
+            return "device=none";
+        }
+        String product = d.getProductName();
+        String manufacturer = d.getManufacturerName();
+        return "vid=" + Integer.toHexString(d.getVendorId())
+                + " pid=" + Integer.toHexString(d.getProductId())
+                + " class=" + d.getDeviceClass()
+                + " ifaces=" + d.getInterfaceCount()
+                + " perm=" + usb.hasPermission(d)
+                + " name=" + (product == null ? "?" : product.replace(' ', '_'))
+                + " by=" + (manufacturer == null ? "?" : manufacturer.replace(' ', '_'));
+    }
+
+    private void armPermissionWatchdog(final UsbDevice d) {
+        cancelPermissionWatchdog();
+        permissionWatchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (d == null) {
+                    return;
+                }
+                if (usb.hasPermission(d)) {
+                    usbNote("watchdog: permission appeared late");
+                    connect(d);
+                    return;
+                }
+                usbNote("watchdog: no answer from the system after 9s " + usbSummary(d));
+                showIdle(permissionHelp());
+            }
+        };
+        main.postDelayed(permissionWatchdog, 9000);
+    }
+
+    private void cancelPermissionWatchdog() {
+        if (permissionWatchdog != null) {
+            main.removeCallbacks(permissionWatchdog);
+            permissionWatchdog = null;
+        }
+    }
+
+    private String permissionHelp() {
+        return "الأندرويد مسك إذن الهارد من غير ما يسألك، أو رفضه من غير ما تقول.\n"
+                + "جرب بالترتيب: افصل الكابل ووصّله تاني، وبعدها اضغط «دوّر على الهارد»؛ "
+                + "ولو لسه، اقفل التطبيقات اللي بتقرا من الهارد (زي Files) وجرب تاني.\n\n"
+                + "ابعتلنا السطور دي لو المشكلة فضلت:\n" + diagnostic;
+    }
+
     private void requestPermission(UsbDevice d) {
         try {
             PendingIntent pi = PendingIntent.getBroadcast(this, 0,
                     new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            pendingDevice = d;
+            usbNote("asking for permission " + usbSummary(d));
             usb.requestPermission(d, pi);
+            if (usb.hasPermission(d)) {
+                // some ROMs grant on the spot without showing anything
+                usbNote("granted without a dialog");
+                connect(d);
+                return;
+            }
             showIdle("مستني إذن الـ USB من الأندرويد…");
+            armPermissionWatchdog(d);
         } catch (RuntimeException e) {
-            showError("مش قادر أطلب إذن USB", e.getMessage());
+            usbNote("requestPermission threw " + e);
+            showError("مش قادر أطلب إذن USB", e.getMessage() + "\n\n" + diagnostic);
         }
     }
 
@@ -577,7 +675,18 @@ public final class MainActivity extends Activity {
     }
 
     private void connect(final UsbDevice d) {
+        if (d == null) {
+            showIdle("مفيش هارد موصول.");
+            return;
+        }
+        if (!usb.hasPermission(d)) {
+            usbNote("connect without permission, asking instead " + usbSummary(d));
+            requestPermission(d);
+            return;
+        }
+        cancelPermissionWatchdog();
         device = d;
+        usbNote("opening " + usbSummary(d));
         showBusy("بفتح الهارد…");
         io.execute(new Runnable() {
             @Override
@@ -636,7 +745,8 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            showError("مش قادر أقرا الهارد", explain(e));
+                            usbNote("read failed: " + e.getMessage());
+                            showError("مش قادر أقرا الهارد", explain(e) + "\n\n" + diagnostic);
                         }
                     });
                 }

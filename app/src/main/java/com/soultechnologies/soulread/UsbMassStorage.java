@@ -84,11 +84,27 @@ public final class UsbMassStorage {
         }
         UsbDeviceConnection connection = manager.openDevice(device);
         if (connection == null) {
-            throw new IOException("Android refused to open the USB device");
+            // openDevice returns null when the app holds no permission for this device
+            throw new IOException("the system would not open the drive (no USB permission, "
+                    + "vid=" + Integer.toHexString(device.getVendorId())
+                    + " pid=" + Integer.toHexString(device.getProductId()) + ")");
         }
-        if (!connection.claimInterface(ms, true)) {
+        boolean claimed = connection.claimInterface(ms, true);
+        if (!claimed) {
+            // some ROMs hold the interface for a moment after the permission is granted
+            try {
+                Thread.sleep(400);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            claimed = connection.claimInterface(ms, true);
+        }
+        if (!claimed) {
             connection.close();
-            throw new IOException("could not claim the USB interface");
+            throw new IOException("another app or the system itself is using the drive "
+                    + "(interface class " + ms.getInterfaceClass()
+                    + ", vid=" + Integer.toHexString(device.getVendorId())
+                    + " pid=" + Integer.toHexString(device.getProductId()) + ")");
         }
         UsbMassStorage storage = new UsbMassStorage(connection, ms, epIn, epOut, 0);
         try {
