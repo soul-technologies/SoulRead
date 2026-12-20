@@ -440,7 +440,7 @@ public final class MainActivity extends Activity {
     }
 
     private void showAbout() {
-        String text = "Soul Read 1.1.1\n"
+        String text = "Soul Read 1.1.2\n"
                 + "AHMED ADEL / Soul Technologies\n\n"
                 + "بيقرا الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32.\n"
                 + "بينسخ من الهارد للموبايل، وبيرفع من الموبايل للهارد على exFAT و FAT32، "
@@ -693,7 +693,18 @@ public final class MainActivity extends Activity {
             public void run() {
                 try {
                     closeDriveOnWorker();
-                    final UsbMassStorage s = UsbMassStorage.open(usb, d);
+                    final UsbMassStorage s = UsbMassStorage.open(usb, d, new UsbMassStorage.Status() {
+                        @Override
+                        public void onStatus(final String message) {
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    busyText.setText(message);
+                                    usbNote(message);
+                                }
+                            });
+                        }
+                    });
                     final BlockDevice bd = new UsbBlockDevice(s);
                     List<Volume> parts = PartitionTable.parse(bd);
                     final List<VolumeInfo> found = new ArrayList<>();

@@ -36,6 +36,9 @@ public final class UsbMassStorage {
     private int maxTransfer = 64 * 1024;
     private boolean inSense;
     private boolean writable = true;
+    private Status status;
+    private int lastStatus = -1;
+    private String lastSense = "";
 
     private UsbMassStorage(UsbDeviceConnection conn, UsbInterface iface, UsbEndpoint in, UsbEndpoint out, int lun) {
         this.conn = conn;
@@ -54,7 +57,16 @@ public final class UsbMassStorage {
         return false;
     }
 
+    /** Told what the drive is doing while it is being brought up. */
+    public interface Status {
+        void onStatus(String message);
+    }
+
     public static UsbMassStorage open(UsbManager manager, UsbDevice device) throws IOException {
+        return open(manager, device, null);
+    }
+
+    public static UsbMassStorage open(UsbManager manager, UsbDevice device, Status status) throws IOException {
         UsbInterface ms = null;
         for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface it = device.getInterface(i);
@@ -107,11 +119,13 @@ public final class UsbMassStorage {
                     + " pid=" + Integer.toHexString(device.getProductId()) + ")");
         }
         UsbMassStorage storage = new UsbMassStorage(connection, ms, epIn, epOut, 0);
+        storage.status = status;
         try {
             storage.init();
         } catch (IOException e) {
+            String detail = storage.scsiDetail();
             storage.close();
-            throw e;
+            throw new IOException(e.getMessage() + " (" + detail + ")");
         }
         return storage;
     }
@@ -130,8 +144,16 @@ public final class UsbMassStorage {
         }
         // a spinning disk can take several seconds before it answers
         boolean ready = false;
-        for (int attempt = 0; attempt < 12 && !ready; attempt++) {
+        for (int attempt = 0; attempt < 30 && !ready; attempt++) {
             ready = command(new byte[]{0x00, 0, 0, 0, 0, 0}, 0, false, null, 0);
+            if (!ready) {
+                if (status != null && attempt == 0) {
+                    status.onStatus("الهارد لسه بيلف وبيستعد… بنستنى");
+                } else if (status != null && attempt == 8) {
+                    status.onStatus("الهارد واخد وقت أطول من المتوقع… لسه بنستنى");
+                }
+                sleep(700);
+            }
             if (!ready) {
                 sleep(400);
             }
@@ -222,7 +244,7 @@ public final class UsbMassStorage {
     }
 
     private void writeOnce(long lba, int count, byte[] src, int offset, int bytes) throws IOException {
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 0; attempt < 5; attempt++) {
             byte[] cb;
             if (lba > 0xFFFFFFFFL) {
                 cb = new byte[16];
@@ -242,13 +264,28 @@ public final class UsbMassStorage {
             }
             sleep(120);
         }
-        throw new IOException("the drive could not write sector " + lba);
+        throw new IOException("the drive could not write sector " + lba + " (" + scsiDetail() + ")");
     }
 
     /**
      * Tells the drive to write its cache to the medium. Without this a pulled cable can
      * leave the filesystem half-written even though every write command was accepted.
      */
+    /** The last SCSI status and sense data, in words, for the error line. */
+    public String scsiDetail() {
+        StringBuilder sb = new StringBuilder();
+        if (lastStatus >= 0) {
+            sb.append("csw status=").append(lastStatus);
+        }
+        if (!lastSense.isEmpty()) {
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            sb.append(lastSense);
+        }
+        return sb.length() == 0 ? "no SCSI detail" : sb.toString();
+    }
+
     public void flush() throws IOException {
         byte[] cb = new byte[10];
         cb[0] = 0x35; // SYNCHRONIZE CACHE (10)
@@ -260,7 +297,7 @@ public final class UsbMassStorage {
     }
 
     private void readOnce(long lba, int count, byte[] dst, int offset, int bytes) throws IOException {
-        for (int attempt = 0; attempt < 3; attempt++) {
+        for (int attempt = 0; attempt < 5; attempt++) {
             byte[] cb;
             if (lba > 0xFFFFFFFFL) {
                 cb = new byte[16];
@@ -278,10 +315,11 @@ public final class UsbMassStorage {
             if (command(cb, bytes, true, dst, offset)) {
                 return;
             }
-            // unit attention / becoming ready: the drive clears it after one report
-            sleep(120);
+            // unit attention / becoming ready: the drive clears it after one report, and a
+            // drive that is still spinning up needs a few seconds before it answers at all
+            sleep(attempt == 0 ? 120 : attempt * 900L);
         }
-        throw new IOException("the drive could not read sector " + lba);
+        throw new IOException("the drive could not read sector " + lba + " (" + scsiDetail() + ")");
     }
 
     private boolean command(byte[] cb, int dataLength, boolean dataIn, byte[] data, int dataOffset)
@@ -296,25 +334,31 @@ public final class UsbMassStorage {
         System.arraycopy(cb, 0, cbw, 15, Math.min(cb.length, 16));
 
         if (bulkOut(cbw, 0, CBW_SIZE) != CBW_SIZE) {
-            throw new IOException("the drive did not accept the command");
+            recover();
+            throw new IOException("the drive did not take the command (timeout sending it)");
         }
         if (dataLength > 0) {
             if (dataIn) {
                 int got = bulkIn(data, dataOffset, dataLength);
                 if (got != dataLength) {
+                    recover();
                     throw new IOException("short read from the drive (" + got + "/" + dataLength + ")");
                 }
             } else if (bulkOut(data, dataOffset, dataLength) != dataLength) {
+                recover();
                 throw new IOException("short write to the drive");
             }
         }
         if (bulkIn(csw, 0, CSW_SIZE) != CSW_SIZE) {
-            throw new IOException("the drive sent no status");
+            // a bridge that stalls mid-command answers nothing at all; clear it and retry
+            recover();
+            throw new IOException("the drive stopped answering (timeout reading its status)");
         }
         if (u32(csw, 0) != CSW_SIGNATURE) {
             throw new IOException("bad status signature from the drive");
         }
         int status = csw[12] & 0xFF;
+        lastStatus = status;
         if (status == 0) {
             return true;
         }
@@ -340,6 +384,10 @@ public final class UsbMassStorage {
             }
             int key = sense[2] & 0x0F;
             int asc = sense[12] & 0xFF;
+            int ascq = sense[13] & 0xFF;
+            lastSense = "sense key=0x" + Integer.toHexString(key)
+                    + " asc=0x" + Integer.toHexString(asc)
+                    + " ascq=0x" + Integer.toHexString(ascq);
             if (key == 6) {
                 return true; // unit attention
             }
@@ -377,6 +425,22 @@ public final class UsbMassStorage {
             total += n;
         }
         return total;
+    }
+
+    /** The bulk-only mass storage reset, which is what a stalled bridge expects next. */
+    private void bomReset() {
+        try {
+            conn.controlTransfer(0x21, 0xFF, 0x0000, iface.getId(), null, 0, 2000);
+        } catch (RuntimeException ignored) {
+            // the reset is best effort; the halt clears below usually do the rest
+        }
+    }
+
+    private void recover() {
+        bomReset();
+        clearHalt(in);
+        clearHalt(out);
+        inSense = false;
     }
 
     private void clearHalt(UsbEndpoint ep) {
