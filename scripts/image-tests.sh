@@ -18,7 +18,7 @@ mkdir -p "$WORK" "$MNT"
 echo "== compiling the readers and the test harness"
 rm -rf "$CORE"
 javac -encoding UTF-8 -d "$CORE" --release 11 $(find "$ROOT/app/src/main/java/com/soultechnologies/soulread/core" -name '*.java')
-javac -encoding UTF-8 -d "$CORE" -cp "$CORE" --release 11 "$ROOT/tools/SelfTest.java"
+javac -encoding UTF-8 -d "$CORE" -cp "$CORE" --release 11 "$ROOT/tools/SelfTest.java" "$ROOT/tools/RATest.java"
 
 mkfs_for() { # $1 fs, $2 label, $3 image
   case "$1" in
@@ -122,6 +122,23 @@ run_case() { # name scheme fs size_mb label volindex
     [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
     return 0
   fi
+  # the same file through the seekable path the player uses: odd-sized reads and random seeks
+  if ! java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$CORE" RATest "$img" big.iso \
+      > "$WORK/$name.random" 2>&1; then
+    echo "FAILED $name: the seekable read path errored"
+    tail -5 "$WORK/$name.random"
+    FAILURES=$((FAILURES + 1))
+    [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
+    return 0
+  fi
+  if ! grep -q '^OK' "$WORK/$name.random"; then
+    echo "FAILED $name: the seekable read path did not match the file"
+    tail -5 "$WORK/$name.random"
+    FAILURES=$((FAILURES + 1))
+    [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
+    return 0
+  fi
+  echo "$(grep '^OK' "$WORK/$name.random")"
   echo "OK $name ($(wc -l < "$WORK/$name.expected") entries match, every file hashed)"
   [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
 }
