@@ -96,7 +96,15 @@ run_case() { # name scheme fs size_mb label volindex
     > "$WORK/$name.raw" 2> "$WORK/$name.err"
   local code=$?
   set -e
-  grep '^VOL|' "$WORK/$name.raw" || true
+  vol_line=$(grep '^VOL|' "$WORK/$name.raw" || true)
+  echo "$vol_line"
+  # the label has to come back the way the volume was made: it is what the app shows
+  if ! printf '%s' "$vol_line" | grep -q "|$label|"; then
+    echo "FAILED $name: the volume label was not read back (wanted $label)"
+    FAILURES=$((FAILURES + 1))
+    [ "${KEEP_IMAGES:-0}" = 1 ] || rm -f "$img"
+    return 0
+  fi
   grep -v '^VOL|' "$WORK/$name.raw" > "$WORK/$name.actual" || true
   if [ $code -ne 0 ]; then
     echo "FAILED $name: the reader errored"

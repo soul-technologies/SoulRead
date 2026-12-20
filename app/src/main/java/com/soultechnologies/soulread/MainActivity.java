@@ -104,6 +104,19 @@ public final class MainActivity extends Activity {
         String label = "";
         long total;
         long free;
+        int letterIndex;
+
+        /** The letter Windows would most likely give this partition: C, D, E... */
+        String letter() {
+            return String.valueOf((char) ('C' + letterIndex));
+        }
+
+        String title() {
+            if (label == null || label.trim().isEmpty()) {
+                return letter() + ":";
+            }
+            return letter() + ": " + label.trim();
+        }
     }
 
     private static final class Row {
@@ -491,8 +504,9 @@ public final class MainActivity extends Activity {
         rows.clear();
         for (VolumeInfo v : volumes) {
             Row r = new Row();
-            r.name = (v.label == null || v.label.isEmpty() ? "هارد USB" : v.label);
-            r.meta = FsDetector.name(v.type) + " • " + Fmt.size(v.total);
+            r.name = v.title();
+            r.meta = FsDetector.name(v.type) + " • " + Fmt.size(v.total)
+                    + (v.free > 0 ? " • " + Fmt.size(v.free) + " فاضي" : "");
             r.dir = true;
             r.volume = v;
             rows.add(r);
@@ -518,7 +532,7 @@ public final class MainActivity extends Activity {
         if (sb.length() == 0) {
             sb.append('/');
         }
-        pathView.setText(sb.toString());
+        pathView.setText((currentVolume == null ? "" : currentVolume.title() + "  ") + sb);
         if (writeBar != null) {
             writeBar.setVisibility(writer != null && !showingVolumes ? View.VISIBLE : View.GONE);
         }
@@ -734,6 +748,9 @@ public final class MainActivity extends Activity {
                             info.label = v.name;
                         }
                         found.add(info);
+                    }
+                    for (int i = 0; i < found.size(); i++) {
+                        found.get(i).letterIndex = i;
                     }
                     main.post(new Runnable() {
                         @Override
