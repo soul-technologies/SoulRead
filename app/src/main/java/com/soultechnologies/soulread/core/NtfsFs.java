@@ -264,6 +264,99 @@ public final class NtfsFs implements Fs {
     }
 
     @Override
+    public RandomAccess randomAccess(FsEntry file) throws IOException {
+        Record rec = record(file.id);
+        if (rec == null) {
+            throw new IOException("that file cannot be read");
+        }
+        List<Attr> extents = dataExtents(rec);
+        if (extents.isEmpty()) {
+            final byte[] empty = new byte[0];
+            return new RandomAccess() {
+                @Override
+                public int readAt(long position, byte[] dst, int dstOffset, int length) {
+                    return -1;
+                }
+
+                @Override
+                public long size() {
+                    return empty.length;
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+        }
+        Attr first = extents.get(0);
+        if (!first.nonResident) {
+            final byte[] data = first.resident();
+            return new RandomAccess() {
+                @Override
+                public int readAt(long position, byte[] dst, int dstOffset, int length) {
+                    if (position >= data.length) {
+                        return -1;
+                    }
+                    int n = (int) Math.min(length, data.length - position);
+                    System.arraycopy(data, (int) position, dst, dstOffset, n);
+                    return n;
+                }
+
+                @Override
+                public long size() {
+                    return data.length;
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+        }
+        for (Attr a : extents) {
+            if ((a.flags & 0x0001) != 0) {
+                throw new IOException("compressed NTFS files cannot be played straight from the drive");
+            }
+        }
+        long size = 0;
+        for (Attr a : extents) {
+            size = Math.max(size, a.dataSize);
+        }
+        final RunList runs;
+        if (extents.size() == 1) {
+            runs = first.runs;
+        } else {
+            List<RunList> parts = new ArrayList<>();
+            for (Attr a : extents) {
+                if (a.runs != null) {
+                    parts.add(a.runs);
+                }
+            }
+            runs = RunList.concat(parts);
+        }
+        final long length = size;
+        return new RandomAccess() {
+            @Override
+            public int readAt(long position, byte[] dst, int dstOffset, int len) throws IOException {
+                if (position >= length) {
+                    return -1;
+                }
+                int n = (int) Math.min(len, length - position);
+                runs.read(dev, clusterSize, position, dst, dstOffset, n);
+                return n;
+            }
+
+            @Override
+            public long size() {
+                return length;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
+    @Override
     public InputStream open(FsEntry file) throws IOException {
         Record rec = record(file.id);
         if (rec == null) {

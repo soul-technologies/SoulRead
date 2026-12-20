@@ -246,6 +246,51 @@ public final class ExFatFs implements WritableFs {
     }
 
     @Override
+    public RandomAccess randomAccess(FsEntry file) throws IOException {
+        final long first = file.id;
+        final long size = file.size;
+        final boolean contiguous = (file.flags & 2) != 0;
+        final java.util.List<Long> chain = contiguous || first < 2 ? null : chain(first);
+        return new RandomAccess() {
+            @Override
+            public int readAt(long position, byte[] dst, int dstOffset, int length) throws IOException {
+                if (position >= size) {
+                    return -1;
+                }
+                int left = (int) Math.min(length, size - position);
+                int done = 0;
+                long pos = position;
+                while (done < left) {
+                    long index = pos / clusterSize;
+                    int within = (int) (pos % clusterSize);
+                    long cluster;
+                    if (contiguous) {
+                        cluster = first + index;
+                    } else if (chain != null && index < chain.size()) {
+                        cluster = chain.get((int) index);
+                    } else {
+                        break;
+                    }
+                    int n = Math.min(left - done, clusterSize - within);
+                    reader.readBytes(clusterToSector(cluster) * (long) dev.blockSize() + within,
+                            dst, dstOffset + done, n);
+                    pos += n;
+                    done += n;
+                }
+                return done;
+            }
+
+            @Override
+            public long size() {
+                return size;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
     public InputStream open(FsEntry file) throws IOException {
         if (file.directory) {
             throw new IOException("cannot open a directory as a file: " + file.name);

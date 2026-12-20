@@ -32,6 +32,26 @@ final class Fmt {
         return new SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(new Date(millis));
     }
 
+    /** "audio", "video", "image" or "doc": what the app can do with a file. */
+    static String kindOf(String name) {
+        String mime = mimeOf(name);
+        if (mime.startsWith("audio/")) {
+            return "audio";
+        }
+        if (mime.startsWith("video/")) {
+            return "video";
+        }
+        if (mime.startsWith("image/")) {
+            return "image";
+        }
+        return "doc";
+    }
+
+    static boolean isMedia(String name) {
+        String kind = kindOf(name);
+        return kind.equals("audio") || kind.equals("video");
+    }
+
     static String mimeOf(String name) {
         int dot = name.lastIndexOf('.');
         String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.US) : "";

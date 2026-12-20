@@ -18,6 +18,12 @@ public interface Fs {
     /** Opens a file for reading. */
     InputStream open(FsEntry file) throws IOException;
 
+    /**
+     * A seekable view of one file, for playing or showing it without copying it first.
+     * Filesystems that cannot do this throw and the app falls back to a copy.
+     */
+    RandomAccess randomAccess(FsEntry file) throws IOException;
+
     /** Free space in bytes, or -1 when the filesystem does not say cheaply. */
     long freeBytes();
 

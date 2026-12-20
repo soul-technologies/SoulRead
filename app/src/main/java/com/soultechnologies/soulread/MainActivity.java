@@ -44,6 +44,7 @@ import com.soultechnologies.soulread.core.Volume;
 import com.soultechnologies.soulread.core.WritableFs;
 
 import java.io.IOException;
+import java.io.File;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -668,6 +669,7 @@ public final class MainActivity extends Activity {
     }
 
     private void closeDrive() {
+        stopPlayer();
         if (storage != null) {
             try {
                 storage.close();
@@ -929,11 +931,270 @@ public final class MainActivity extends Activity {
                         if (which == 0) {
                             askCopy(entry, false);
                         } else if (which == 1) {
-                            askCopy(entry, true);
+                            openEntry(entry);
                         }
                     }
                 })
                 .show();
+    }
+
+    private void openEntry(final FsEntry entry) {
+        String kind = Fmt.kindOf(entry.name);
+        if (kind.equals("audio") || kind.equals("video")) {
+            playFromDrive(entry, kind.equals("video"));
+        } else if (kind.equals("image")) {
+            showImageFromDrive(entry);
+        } else {
+            openWithOneCopy(entry);
+        }
+    }
+
+    private android.media.MediaPlayer player;
+    private AlertDialog playerDialog;
+
+    /** Plays a song or a video from the drive without copying it: the player seeks the drive. */
+    private void playFromDrive(final FsEntry entry, final boolean video) {
+        stopPlayer();
+        showBusy(video ? "بجهز الفيديو…" : "بجهز الأغنية…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    final com.soultechnologies.soulread.core.RandomAccess source = fs.randomAccess(entry);
+                    final android.media.MediaPlayer mp = new android.media.MediaPlayer();
+                    mp.setDataSource(new DriveMediaSource(source));
+                    mp.prepare();
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            showPlayer(mp, entry, video);
+                        }
+                    });
+                } catch (final Exception e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            toast("مش قادر أشغّل " + entry.name + ": " + e.getMessage());
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void showPlayer(final android.media.MediaPlayer mp, final FsEntry entry, boolean video) {
+        player = mp;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(10), dp(16), dp(6));
+        TextView title = new TextView(this);
+        title.setText(entry.name);
+        title.setTextColor(TEXT);
+        title.setTextSize(14);
+        box.addView(title);
+        if (video) {
+            android.view.SurfaceView surface = new android.view.SurfaceView(this);
+            box.addView(surface, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(220)));
+            mp.setSurface(surface.getHolder().getSurface());
+        }
+        final android.widget.SeekBar bar = new android.widget.SeekBar(this);
+        bar.setMax(mp.getDuration());
+        bar.setProgress(0);
+        box.addView(bar, spaced(0, dp(10)));
+        final TextView position = new TextView(this);
+        position.setTextColor(MUTED);
+        position.setTextSize(12);
+        box.addView(position);
+        final Handler ticker = main;
+        final Runnable[] updater = new Runnable[1];
+        updater[0] = new Runnable() {
+            @Override
+            public void run() {
+                if (player == null) {
+                    return;
+                }
+                try {
+                    bar.setProgress(player.getCurrentPosition());
+                    position.setText(Fmt.size(player.getCurrentPosition()) + " / " + Fmt.size(player.getDuration()));
+                } catch (RuntimeException ignored) {
+                    return;
+                }
+                ticker.postDelayed(updater[0], 500);
+            }
+        };
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    player.seekTo(progress);
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(android.widget.SeekBar seekBar) {
+            }
+
+            @Override
+            public void onStopTrackingTouch(android.widget.SeekBar seekBar) {
+            }
+        });
+        playerDialog = new AlertDialog.Builder(this)
+                .setView(box)
+                .setPositiveButton("وقف", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface dialog, int which) {
+                        stopPlayer();
+                    }
+                })
+                .setOnCancelListener(new android.content.DialogInterface.OnCancelListener() {
+                    @Override
+                    public void onCancel(android.content.DialogInterface dialog) {
+                        stopPlayer();
+                    }
+                })
+                .create();
+        playerDialog.show();
+        mp.start();
+        updater[0].run();
+    }
+
+    private void stopPlayer() {
+        if (player != null) {
+            try {
+                player.stop();
+            } catch (RuntimeException ignored) {
+                // already stopped
+            }
+            try {
+                player.release();
+            } catch (RuntimeException ignored) {
+                // already released
+            }
+            player = null;
+        }
+        if (playerDialog != null) {
+            try {
+                playerDialog.dismiss();
+            } catch (RuntimeException ignored) {
+                // already gone
+            }
+            playerDialog = null;
+        }
+    }
+
+    /** Shows a photo from the drive: decoded in the app, never copied. */
+    private void showImageFromDrive(final FsEntry entry) {
+        showBusy("بجهز الصورة…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                android.graphics.Bitmap bitmap = null;
+                try {
+                    android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options();
+                    bounds.inJustDecodeBounds = true;
+                    android.graphics.BitmapFactory.decodeStream(fs.open(entry), null, bounds);
+                    int sample = 1;
+                    while (bounds.outWidth / (sample * 2) > 2048 && bounds.outHeight / (sample * 2) > 2048) {
+                        sample *= 2;
+                    }
+                    android.graphics.BitmapFactory.Options options = new android.graphics.BitmapFactory.Options();
+                    options.inSampleSize = sample;
+                    bitmap = android.graphics.BitmapFactory.decodeStream(fs.open(entry), null, options);
+                } catch (Exception ignored) {
+                    bitmap = null;
+                } finally {
+                    // the stream reads through the drive, so it is closed by the reader itself
+                }
+                final android.graphics.Bitmap shown = bitmap;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        busyPanel.setVisibility(View.GONE);
+                        showBrowser();
+                        if (shown == null) {
+                            toast("مش قادر أفتح الصورة");
+                            return;
+                        }
+                        ImageView view = new ImageView(MainActivity.this);
+                        view.setImageBitmap(shown);
+                        view.setAdjustViewBounds(true);
+                        view.setPadding(dp(8), dp(8), dp(8), dp(8));
+                        new AlertDialog.Builder(MainActivity.this)
+                                .setTitle(entry.name)
+                                .setView(view)
+                                .setPositiveButton("تمام", null)
+                                .show();
+                    }
+                });
+            }
+        });
+    }
+
+    /** For a document: one copy in the app's cache, opened by whichever app handles it. */
+    private void openWithOneCopy(final FsEntry entry) {
+        showBusy("بجهز الملف…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    File cache = getCacheDir();
+                    File[] old = cache.listFiles();
+                    if (old != null) {
+                        for (File f : old) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                    File target = new File(cache, entry.name.replace('/', '_'));
+                    java.io.InputStream in = fs.open(entry);
+                    java.io.OutputStream out = new java.io.FileOutputStream(target);
+                    try {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                        }
+                    } finally {
+                        try {
+                            in.close();
+                        } catch (Exception ignored) {
+                            // done reading
+                        }
+                        out.close();
+                    }
+                    final Uri uri = CacheFiles.uriFor(MainActivity.this, target);
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            Intent view = new Intent(Intent.ACTION_VIEW);
+                            view.setDataAndType(uri, Fmt.mimeOf(entry.name));
+                            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            try {
+                                startActivity(view);
+                            } catch (RuntimeException e) {
+                                toast("مفيش تطبيق على الموبايل يفتح النوع ده");
+                            }
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            busyPanel.setVisibility(View.GONE);
+                            showBrowser();
+                            toast("مش قادر أجهز الملف: " + explain(e));
+                        }
+                    });
+                }
+            }
+        });
     }
 
     private void askCopy(final FsEntry entry, final boolean openAfter) {
@@ -945,7 +1206,7 @@ public final class MainActivity extends Activity {
                     @Override
                     public void onClick(android.content.DialogInterface dialog, int which) {
                         if (openAfter) {
-                            openFile(entry);
+                            openEntry(entry);
                         } else {
                             startCopy(entry);
                         }

@@ -308,6 +308,44 @@ public final class FatFs implements WritableFs {
     }
 
     @Override
+    public RandomAccess randomAccess(FsEntry file) throws IOException {
+        final java.util.List<Long> chain = chainOf(file.id);
+        final long size = file.size;
+        return new RandomAccess() {
+            @Override
+            public int readAt(long position, byte[] dst, int dstOffset, int length) throws IOException {
+                if (position >= size) {
+                    return -1;
+                }
+                int left = (int) Math.min(length, size - position);
+                int done = 0;
+                long pos = position;
+                while (done < left) {
+                    long index = pos / clusterSize;
+                    int within = (int) (pos % clusterSize);
+                    if (index >= chain.size()) {
+                        break;
+                    }
+                    int n = Math.min(left - done, clusterSize - within);
+                    long byteOffset = clusterToSector(chain.get((int) index)) * (long) dev.blockSize() + within;
+                    reader.readBytes(byteOffset, dst, dstOffset + done, n);
+                    pos += n;
+                    done += n;
+                }
+                return done;
+            }
+
+            @Override
+            public long size() {
+                return size;
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+    }
+
     public InputStream open(FsEntry file) throws IOException {
         if (file.directory) {
             throw new IOException("cannot open a directory as a file: " + file.name);
