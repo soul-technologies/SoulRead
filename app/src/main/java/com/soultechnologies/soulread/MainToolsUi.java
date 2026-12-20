@@ -301,7 +301,7 @@ final class MainToolsUi {
     }
 
     static void showAboutAndDiagnostics(final Activity act, final String diagnostic) {
-        String text = "Soul Read 2.0.0\n"
+        String text = "Soul Read 2.1.0\n"
                 + "AHMED ADEL / Soul Technologies\n\n"
                 + "بيقرا الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32 / FAT16 / FAT12.\n"
                 + "بيشغّل الصوت والفيديو من الهارد نفسه، وبيعرض الصور و PDF والملفات النصية ويفحص/يفك أرشيفات ZIP.\n"
