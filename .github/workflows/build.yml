@@ -10,9 +10,9 @@ on:
         required: false
         default: "false"
       version:
-        description: "Version to publish, e.g. 1.0.0"
+        description: "Version to publish, e.g. 2.1.0"
         required: false
-        default: "1.0.0"
+        default: "2.1.0"
   push:
     branches: [ main ]
     paths-ignore:
@@ -84,7 +84,7 @@ jobs:
           SDKM=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
           yes | "$SDKM" --licenses > /dev/null || true
           for i in 1 2 3; do
-            "$SDKM" --install "platforms;android-34" "build-tools;34.0.0" && break
+            "$SDKM" --install "platforms;android-36" "build-tools;36.0.0" && break
             echo "sdkmanager retry $i"; sleep 20
           done
 
@@ -134,7 +134,7 @@ jobs:
           set -e
           APK=app/build/outputs/apk/release/app-release.apk
           ls -l "$APK"
-          BT="$ANDROID_HOME/build-tools/34.0.0"
+          BT="$ANDROID_HOME/build-tools/36.0.0"
           "$BT/aapt" dump badging "$APK" | grep -E "^package|launchable-activity|sdkVersion|targetSdkVersion" || true
           "$BT/apksigner" verify --print-certs "$APK" | head -6
           unzip -l "$APK" | grep -E "classes.dex|resources.arsc|AndroidManifest" || true
@@ -158,12 +158,16 @@ jobs:
           {
             echo "Soul Read $VERSION"
             echo
-            echo "Reads an external USB hard drive on the phone without root: NTFS, exFAT and FAT32."
-            echo "Browse the drive and copy files or folders to Download/SoulRead."
+            echo "قارئ ومدير الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32 / FAT16 / FAT12."
+            echo "يدعم أندرويد 8 (API 26) حتى أندرويد 16 (API 36)."
             echo
-            echo "Read-only: this version never writes to the drive."
+            echo "• قراءة NTFS و exFAT و FAT32 / FAT16 / FAT12"
+            echo "• كتابة، رفع، إنشاء فولدرات وملاحظات نصية، إعادة تسمية، نقل، حذف، وتهيئة آمنة (Format) على exFAT و FAT32"
+            echo "• عارض PDF، قارئ ملفات نصية وكود مع بحث، فحص وفك أرشيفات ZIP، ومشغل وسائط محسّن"
+            echo "• نسخ في الخلفية (Foreground Service) مع تحقق SHA-256 ووضع المزامنة واختبار السرعة واكتشاف المكررات"
+            echo "• مفضلة، سجل عمليات، عرض شبكة وقائمة مع صور مصغّرة، وضع فاتح/غامق، وقفل حماية للقراءة فقط"
             echo
-            echo "Works on Android 10 and newer, arm64."
+            echo "ملاحظة: NTFS قراءة فقط لحماية بيانات الهارد."
           } > /tmp/notes.md
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" "SoulRead-$VERSION.apk" --clobber
