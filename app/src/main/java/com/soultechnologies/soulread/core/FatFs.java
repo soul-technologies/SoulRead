@@ -32,6 +32,7 @@ public final class FatFs implements WritableFs {
     private final long clusterCount;
     private final long rootCluster;
     private final long fsInfoSector;
+    private final int backupBootSector;
     private final String label;
     private final Map<Long, byte[]> fatCache = new LinkedHashMap<Long, byte[]>(16, 0.75f, true) {
         @Override
@@ -52,7 +53,8 @@ public final class FatFs implements WritableFs {
         numFats = Bytes.u8(b, 16);
         rootEntryCount = Bytes.u16(b, 17);
         long totalSectors = Bytes.u16(b, 19);
-        long fatSize = Bytes.u16(b, 22);
+        int fatSize16 = Bytes.u16(b, 22);
+        long fatSize = fatSize16;
         if (totalSectors == 0) {
             totalSectors = Bytes.u32(b, 32);
         }
@@ -72,7 +74,7 @@ public final class FatFs implements WritableFs {
         rootDirStartSector = reservedSectors + numFats * fatSizeSectors;
         firstDataSector = rootDirStartSector + rootDirSectors;
         clusterCount = sectorsPerCluster == 0 ? 0 : (totalSectors - firstDataSector) / sectorsPerCluster;
-        if (fatSize == 0 || rootEntryCount == 0) {
+        if (fatSize16 == 0 && rootEntryCount == 0) {
             // the FAT32 signature: no 16-bit FAT size and no fixed root directory
             fatType = FAT32;
         } else if (clusterCount < 4085) {
@@ -82,6 +84,7 @@ public final class FatFs implements WritableFs {
         }
         rootCluster = fatType == FAT32 ? (Bytes.u32(b, 44) & 0x0FFFFFFFL) : 0;
         fsInfoSector = fatType == FAT32 ? Bytes.u16(b, 48) : 0;
+        backupBootSector = fatType == FAT32 ? Bytes.u16(b, 50) : 0;
         String l = fatType == FAT32 ? Bytes.ascii(b, 71, 11) : Bytes.ascii(b, 43, 11);
         label = cleanLabel(l);
         if (clusterCount <= 0) {
@@ -110,6 +113,16 @@ public final class FatFs implements WritableFs {
     @Override
     public long totalBytes() {
         return clusterCount * clusterSize;
+    }
+
+    @Override
+    public int sectorSize() {
+        return bytesPerSector;
+    }
+
+    @Override
+    public int clusterSize() {
+        return clusterSize;
     }
 
     @Override
@@ -151,10 +164,10 @@ public final class FatFs implements WritableFs {
             }
             data = readChain(dir.id, -1);
         }
-        return parseDirectory(data);
+        return parseDirectory(data, dir);
     }
 
-    private List<FsEntry> parseDirectory(byte[] data) {
+    private List<FsEntry> parseDirectory(byte[] data, FsEntry parentDir) {
         List<FsEntry> out = new ArrayList<>();
         StringBuilder lfn = null;
         int lfnChecksum = -1;
@@ -204,11 +217,13 @@ public final class FatFs implements WritableFs {
             }
             long cluster = Bytes.u16(data, off + 26);
             if (fatType == FAT32) {
-                cluster |= (Bytes.u16(data, off + 20) << 16) & 0x0FFFFFF0L;
+                cluster |= ((long) Bytes.u16(data, off + 20) << 16) & 0x0FFF0000L;
             }
             boolean isDir = (attr & 0x10) != 0;
             long size = Bytes.u32(data, off + 28);
-            out.add(new FsEntry(name, isDir, size, modified(data, off), cluster));
+            FsEntry listed = new FsEntry(name, isDir, size, modified(data, off), cluster);
+            listed.parent = parentDir;
+            out.add(listed);
         }
         return out;
     }
@@ -420,16 +435,14 @@ public final class FatFs implements WritableFs {
             return cached;
         }
         long byteOffset = fatStartSector * bytesPerSector + index * FAT_CHUNK;
-        byte[] buf = new byte[FAT_CHUNK + 4];
-        try {
-            reader.readBytes(byteOffset, buf, 0, buf.length);
-        } catch (IOException e) {
-            // the last chunk can run past the end of the FAT
-            byte[] shortBuf = new byte[FAT_CHUNK];
-            reader.readBytes(byteOffset, shortBuf, 0, FAT_CHUNK);
-            fatCache.put(index, shortBuf);
-            return shortBuf;
+        long totalBytes = dev.blockCount() * (long) dev.blockSize();
+        long available = totalBytes - byteOffset;
+        int want = (int) Math.min(FAT_CHUNK + 4, Math.max(0, available));
+        if (want < 4) {
+            throw new IOException("FAT offset past end of volume");
         }
+        byte[] buf = new byte[FAT_CHUNK + 4];
+        reader.readBytes(byteOffset, buf, 0, want);
         fatCache.put(index, buf);
         return buf;
     }
@@ -439,7 +452,7 @@ public final class FatFs implements WritableFs {
 
     /** True when the volume can be written to. */
     public boolean writable() {
-        return dev.writable() && fatType != FAT12;
+        return dev.writable() && fatType != FAT12 && bytesPerSector % dev.blockSize() == 0;
     }
 
     /** The reason writing is refused, or null when it is allowed. */
@@ -449,6 +462,9 @@ public final class FatFs implements WritableFs {
         }
         if (fatType == FAT12) {
             return "FAT12 volumes are read-only in this version";
+        }
+        if (bytesPerSector % dev.blockSize() != 0) {
+            return "unsupported sector size for writing on this device";
         }
         return null;
     }
@@ -540,8 +556,8 @@ public final class FatFs implements WritableFs {
             }
             put32(s, 492, nextFree);
             dev.write(fsInfoSector, s, 0, bytesPerSector);
-            if (fsInfoSector == 1 && blockCountForBackup()) {
-                dev.write(7, s, 0, bytesPerSector);
+            if (backupBootSector > 0 && fsInfoSector + backupBootSector < reservedSectors && blockCountForBackup()) {
+                dev.write(fsInfoSector + backupBootSector, s, 0, bytesPerSector);
             }
         } catch (IOException e) {
             // free space is cosmetic; a failure here must not lose the file
@@ -651,7 +667,7 @@ public final class FatFs implements WritableFs {
         return sum;
     }
 
-    private static final char[] INVALID = "\\/:*?\"<>|+,;=[]".toCharArray();
+    private static final char[] INVALID = "\\/:*?\"<>|+,;=[].".toCharArray();
 
     private byte[] shortNameFor(String name, byte[] dirData) throws IOException {
         String upper = name.toUpperCase(java.util.Locale.US);
@@ -700,11 +716,12 @@ public final class FatFs implements WritableFs {
         }
         byte[] raw = pad(b, e);
         if (nameTaken(raw, dirData)) {
-            String stem = b.substring(0, Math.min(6, b.length()));
             for (int n = 1; n < 1000; n++) {
-                byte[] candidate = pad(stem + "~" + n, e);
-                if (!nameTaken(candidate, dirData)) {
-                    return candidate;
+                String tail = "~" + n;
+                String candidate = b.substring(0, Math.min(8 - tail.length(), b.length())) + tail;
+                byte[] next = pad(candidate, e);
+                if (!nameTaken(next, dirData)) {
+                    return next;
                 }
             }
             throw new IOException("could not make a short name for " + name);
@@ -953,7 +970,6 @@ public final class FatFs implements WritableFs {
                 throw new IOException("the folder is not empty");
             }
         }
-        freeChain(entry.id);
         byte[] data = dirBytes(dir);
         StringBuilder lfn = null;
         int lfnStart = -1;
@@ -983,8 +999,17 @@ public final class FatFs implements WritableFs {
                 lfn = null;
                 continue;
             }
-            String name = lfn != null ? trimLfn(lfn.toString()) : shortName(data, off);
+            String shortName = shortName(data, off);
+            String name;
+            if (lfn != null) {
+                String longName = trimLfn(lfn.toString());
+                name = longName.isEmpty() ? shortName : longName;
+            } else {
+                name = shortName;
+            }
             if (name.equals(entry.name)) {
+                // Mark the entry removed and persist the directory BEFORE freeing clusters
+                // so a failed lookup or directory write can never corrupt another file.
                 for (int mark = off; mark >= 0; mark -= 32) {
                     data[mark] = (byte) 0xE5;
                     if (mark == lfnStart || lfnStart < 0) {
@@ -992,12 +1017,204 @@ public final class FatFs implements WritableFs {
                     }
                 }
                 writeDirBytes(dir, data);
+                freeChain(entry.id);
                 return;
             }
             lfn = null;
             lfnStart = -1;
         }
         throw new IOException("could not find " + entry.name + " to delete it");
+    }
+
+    @Override
+    public FsEntry rename(FsEntry dir, FsEntry entry, String newName) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        String trimmed = newName == null ? "" : newName.trim();
+        if (trimmed.isEmpty() || trimmed.equals(".") || trimmed.equals("..")) {
+            throw new IOException("invalid name");
+        }
+        if (trimmed.equals(entry.name)) {
+            return entry;
+        }
+        boolean caseOnly = trimmed.equalsIgnoreCase(entry.name);
+        if (!caseOnly) {
+            for (FsEntry e : list(dir)) {
+                if (e.name.equalsIgnoreCase(trimmed)) {
+                    throw new IOException("يوجد ملف أو فولدر بنفس الاسم بالفعل");
+                }
+            }
+        }
+        byte[] data = dirBytes(dir);
+        int[] span = findEntrySpan(data, entry.name);
+        if (span == null) {
+            throw new IOException("could not find " + entry.name);
+        }
+        int entryOff = span[0];
+        int lfnStart = span[1];
+        int attr = data[entryOff + 11] & 0xFF;
+        long size = Bytes.u32(data, entryOff + 28);
+        long firstCluster = Bytes.u16(data, entryOff + 26);
+        if (fatType == FAT32) {
+            firstCluster |= ((long) Bytes.u16(data, entryOff + 20) << 16) & 0x0FFF0000L;
+        }
+        // Save timestamps
+        byte[] rawMeta = new byte[12];
+        System.arraycopy(data, entryOff + 14, rawMeta, 0, 12);
+
+        // Clear old slots in memory first so short-name uniqueness ignores the old entry
+        for (int mark = entryOff; mark >= 0; mark -= 32) {
+            data[mark] = (byte) 0xE5;
+            if (mark == lfnStart || lfnStart < 0) {
+                break;
+            }
+        }
+        byte[] replacement = buildEntry(trimmed, attr, firstCluster, size, data);
+        int repOff = replacement.length - 32;
+        // Preserve original creation/access/modified timestamps
+        System.arraycopy(rawMeta, 0, replacement, repOff + 14, 6);
+        System.arraycopy(rawMeta, 8, replacement, repOff + 22, 4);
+
+        int at = findFreeSlots(data, replacement.length / 32);
+        if (at >= 0) {
+            System.arraycopy(replacement, 0, data, at, replacement.length);
+            writeDirBytes(dir, data);
+        } else {
+            // Persist deletion of old slots first, then grow directory via addEntry
+            writeDirBytes(dir, data);
+            addEntry(dir, replacement);
+        }
+        FsEntry out = new FsEntry(trimmed, entry.directory, size, entry.modifiedMillis, firstCluster, entry.flags);
+        out.parent = dir;
+        return out;
+    }
+
+    @Override
+    public FsEntry move(FsEntry fromDir, FsEntry entry, FsEntry toDir) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        long fromId = fromDir == null ? 0 : fromDir.id;
+        long toId = toDir == null ? 0 : toDir.id;
+        if (fromId == toId) {
+            return entry;
+        }
+        if (entry.directory) {
+            if (entry.id == toId) {
+                throw new IOException("لا يمكن نقل الفولدر داخل نفسه");
+            }
+            FsEntry walk = toDir;
+            int guard = 0;
+            while (walk != null && guard++ < 64) {
+                if (walk.id == entry.id) {
+                    throw new IOException("لا يمكن نقل الفولدر داخل أحد فروعه");
+                }
+                walk = walk.parent;
+            }
+        }
+        for (FsEntry e : list(toDir)) {
+            if (e.name.equalsIgnoreCase(entry.name)) {
+                throw new IOException("يوجد عنصر بنفس الاسم في المجلد الهدف");
+            }
+        }
+        byte[] fromData = dirBytes(fromDir);
+        int[] span = findEntrySpan(fromData, entry.name);
+        if (span == null) {
+            throw new IOException("could not find " + entry.name);
+        }
+        int entryOff = span[0];
+        int lfnStart = span[1];
+        int attr = fromData[entryOff + 11] & 0xFF;
+        long size = Bytes.u32(fromData, entryOff + 28);
+        long firstCluster = Bytes.u16(fromData, entryOff + 26);
+        if (fatType == FAT32) {
+            firstCluster |= ((long) Bytes.u16(fromData, entryOff + 20) << 16) & 0x0FFF0000L;
+        }
+        byte[] rawMeta = new byte[12];
+        System.arraycopy(fromData, entryOff + 14, rawMeta, 0, 12);
+
+        byte[] toData = dirBytes(toDir);
+        byte[] newEntry = buildEntry(entry.name, attr, firstCluster, size, toData);
+        int repOff = newEntry.length - 32;
+        System.arraycopy(rawMeta, 0, newEntry, repOff + 14, 6);
+        System.arraycopy(rawMeta, 8, newEntry, repOff + 22, 4);
+
+        // Add to destination FIRST so a full destination never loses the source entry
+        addEntry(toDir, newEntry);
+
+        // Remove from source directory (without freeing clusters)
+        for (int mark = entryOff; mark >= 0; mark -= 32) {
+            fromData[mark] = (byte) 0xE5;
+            if (mark == lfnStart || lfnStart < 0) {
+                break;
+            }
+        }
+        writeDirBytes(fromDir, fromData);
+
+        // Update ".." pointer when moving a subdirectory
+        if (entry.directory && firstCluster >= 2) {
+            byte[] childData = readChain(firstCluster, clusterSize);
+            if (childData.length >= 64 && childData[32] == '.' && childData[33] == '.') {
+                long newParent = toDir == null ? 0 : toDir.id;
+                childData[32 + 20] = (byte) ((newParent >> 16) & 0xFF);
+                childData[32 + 21] = (byte) ((newParent >> 24) & 0xFF);
+                childData[32 + 26] = (byte) (newParent & 0xFF);
+                childData[32 + 27] = (byte) ((newParent >> 8) & 0xFF);
+                dev.write(clusterToSector(firstCluster), childData, 0, clusterSize);
+            }
+        }
+        FsEntry out = new FsEntry(entry.name, entry.directory, size, entry.modifiedMillis, firstCluster, entry.flags);
+        out.parent = toDir;
+        return out;
+    }
+
+    private int[] findEntrySpan(byte[] data, String targetName) {
+        StringBuilder lfn = null;
+        int lfnStart = -1;
+        for (int off = 0; off + 32 <= data.length; off += 32) {
+            int first = data[off] & 0xFF;
+            if (first == 0x00) {
+                lfn = null;
+                lfnStart = -1;
+                continue;
+            }
+            if (first == 0xE5) {
+                lfn = null;
+                lfnStart = -1;
+                continue;
+            }
+            int attr = data[off + 11] & 0xFF;
+            if ((attr & 0x3F) == 0x0F) {
+                if ((first & 0x40) != 0) {
+                    lfn = new StringBuilder();
+                    lfnStart = off;
+                }
+                if (lfn != null) {
+                    lfn.insert(0, lfnChunk(data, off));
+                }
+                continue;
+            }
+            if ((attr & 0x08) != 0 && (attr & 0x10) == 0) {
+                lfn = null;
+                lfnStart = -1;
+                continue;
+            }
+            String shortName = shortName(data, off);
+            String name;
+            if (lfn != null) {
+                String longName = trimLfn(lfn.toString());
+                name = longName.isEmpty() ? shortName : longName;
+            } else {
+                name = shortName;
+            }
+            if (name.equals(targetName)) {
+                return new int[]{off, lfnStart};
+            }
+            lfn = null;
+            lfnStart = -1;
+        }
+        return null;
     }
 
     /** Streams a FAT chain. */

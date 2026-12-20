@@ -15,15 +15,15 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /**
- * Copies files from the phone onto the drive.
- *
- * The filesystems here need to know a file's size before its bytes go in, so a file whose
- * provider does not report a size is first staged in the app's cache, then written.
+ * Copies files from the phone onto the drive with conflict policy support,
+ * free-space check, and clean cancellation handling.
  */
 final class UploadTask {
     interface Listener {
@@ -34,6 +34,7 @@ final class UploadTask {
 
     static final class Result {
         int files;
+        int skipped;
         long bytes;
         List<String> written = new ArrayList<>();
     }
@@ -42,7 +43,7 @@ final class UploadTask {
     }
 
     static Result upload(ContentResolver resolver, WritableFs fs, FsEntry dir, List<Uri> uris,
-                         File cacheDir, Listener listener) throws IOException {
+                         File cacheDir, int conflictPolicy, Listener listener) throws IOException {
         Result result = new Result();
         long totalBytes = 0;
         final List<long[]> sizes = new ArrayList<>();
@@ -50,6 +51,9 @@ final class UploadTask {
         final List<File> staged = new ArrayList<>();
         try {
             for (Uri uri : uris) {
+                if (listener != null && listener.isCancelled()) {
+                    throw new IOException("cancelled");
+                }
                 String name = displayName(resolver, uri);
                 long size = sizeOf(resolver, uri);
                 File temp = null;
@@ -63,9 +67,15 @@ final class UploadTask {
                 totalBytes += size;
             }
 
-            Set<String> taken = new HashSet<>();
+            long free = fs.freeBytes();
+            if (free > 0 && totalBytes > free) {
+                throw new IOException("المساحة الفاضية على الهارد مش كفاية (" + Fmt.size(free)
+                        + " فاضي، مطلوب " + Fmt.size(totalBytes) + ")");
+            }
+
+            Map<String, FsEntry> takenMap = new HashMap<>();
             for (FsEntry e : fs.list(dir)) {
-                taken.add(e.name.toLowerCase());
+                takenMap.put(e.name.toLowerCase(Locale.ROOT), e);
             }
 
             long bytesDone = 0;
@@ -73,41 +83,72 @@ final class UploadTask {
                 if (listener != null && listener.isCancelled()) {
                     throw new IOException("cancelled");
                 }
-                String name = unique(names.get(i), taken);
-                taken.add(name.toLowerCase());
+                String origName = names.get(i);
                 long size = sizes.get(i)[0];
+                String lower = origName.toLowerCase(Locale.ROOT);
+                FsEntry clash = takenMap.get(lower);
+                String name = origName;
+                if (clash != null) {
+                    if (conflictPolicy == AppPrefs.CONFLICT_SKIP) {
+                        result.skipped++;
+                        bytesDone += size;
+                        continue;
+                    } else if (conflictPolicy == AppPrefs.CONFLICT_OVERWRITE && !clash.directory) {
+                        fs.delete(dir, clash);
+                        takenMap.remove(lower);
+                    } else {
+                        name = unique(origName, takenMap.keySet());
+                    }
+                }
                 if (listener != null) {
                     listener.onProgress(i, uris.size(), name, bytesDone, totalBytes);
                 }
-                FsEntry file = fs.createFile(dir, name, size);
-                OutputStream out = fs.openWrite(file);
+                // Open source BEFORE creating destination entry
                 InputStream in = staged.get(i) != null
                         ? new FileInputStream(staged.get(i))
                         : resolver.openInputStream(uris.get(i));
                 if (in == null) {
                     throw new IOException("the phone would not open " + name);
                 }
+                OutputStream out = null;
+                FsEntry created = null;
+                boolean finished = false;
                 try {
+                    created = fs.createFile(dir, name, size);
+                    out = fs.openWrite(created);
                     byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
+                        if (listener != null && listener.isCancelled()) {
+                            throw new IOException("cancelled");
+                        }
                         out.write(buf, 0, n);
                         bytesDone += n;
                         if (listener != null) {
                             listener.onProgress(i, uris.size(), name, bytesDone, totalBytes);
-                            if (listener.isCancelled()) {
-                                throw new IOException("cancelled");
-                            }
                         }
                     }
+                    finished = true;
                 } finally {
                     try {
                         in.close();
                     } catch (IOException ignored) {
-                        // the read is over either way
                     }
-                    out.close();
+                    if (out != null) {
+                        try {
+                            out.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
+                    if (!finished && created != null) {
+                        try {
+                            fs.delete(dir, created);
+                        } catch (IOException ignored) {
+                            // best effort cleanup of cancelled upload
+                        }
+                    }
                 }
+                takenMap.put(name.toLowerCase(Locale.ROOT), created);
                 result.files++;
                 result.bytes += size;
                 result.written.add(name);
@@ -134,7 +175,6 @@ final class UploadTask {
                 }
             }
         } catch (RuntimeException ignored) {
-            // fall through to the path
         } finally {
             if (c != null) {
                 c.close();
@@ -149,7 +189,15 @@ final class UploadTask {
     }
 
     private static String clean(String name) {
-        String out = name.replace('/', '-').replace('\\', '-').replace(':', '-').replace('\u0000', '-');
+        String out = name.replace('/', '-').replace('\\', '-').replace(':', '-').replace('\u0000', '-')
+                .replace('*', '-').replace('?', '-').replace('"', '-')
+                .replace('<', '-').replace('>', '-').replace('|', '-').trim();
+        while (out.endsWith(".") && out.length() > 1) {
+            out = out.substring(0, out.length() - 1).trim();
+        }
+        if (out.isEmpty() || out.equals(".") || out.equals("..")) {
+            return "file";
+        }
         if (out.length() > 200) {
             out = out.substring(0, 200);
         }
@@ -164,7 +212,6 @@ final class UploadTask {
                 return c.getLong(0);
             }
         } catch (RuntimeException ignored) {
-            // the provider does not answer; stage it instead
         } finally {
             if (c != null) {
                 c.close();
@@ -179,30 +226,24 @@ final class UploadTask {
             throw new IOException("the phone would not open the file");
         }
         long total = 0;
-        try {
-            OutputStream out = new FileOutputStream(temp);
-            try {
-                byte[] buf = new byte[64 * 1024];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    total += n;
-                }
-            } finally {
-                out.close();
+        try (OutputStream out = new FileOutputStream(temp)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                total += n;
             }
         } finally {
             try {
                 in.close();
             } catch (IOException ignored) {
-                // done reading
             }
         }
         return total;
     }
 
     private static String unique(String name, Set<String> taken) {
-        if (!taken.contains(name.toLowerCase())) {
+        if (!taken.contains(name.toLowerCase(Locale.ROOT))) {
             return name;
         }
         int dot = name.lastIndexOf('.');
@@ -210,7 +251,7 @@ final class UploadTask {
         String ext = dot > 0 ? name.substring(dot) : "";
         for (int i = 2; i < 1000; i++) {
             String candidate = base + " (" + i + ")" + ext;
-            if (!taken.contains(candidate.toLowerCase())) {
+            if (!taken.contains(candidate.toLowerCase(Locale.ROOT))) {
                 return candidate;
             }
         }

@@ -46,6 +46,11 @@ public final class SliceBlockDevice implements BlockDevice {
     }
 
     @Override
+    public void flush() throws IOException {
+        parent.flush();
+    }
+
+    @Override
     public void close() {
         // the parent owns the device
     }

@@ -36,6 +36,8 @@ public final class UsbMassStorage {
     private int maxTransfer = 64 * 1024;
     private boolean inSense;
     private boolean writable = true;
+    private boolean closed;
+    private boolean lastRetryable = true;
     private Status status;
     private int lastStatus = -1;
     private String lastSense = "";
@@ -71,8 +73,13 @@ public final class UsbMassStorage {
         for (int i = 0; i < device.getInterfaceCount(); i++) {
             UsbInterface it = device.getInterface(i);
             if (it.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
-                ms = it;
-                break;
+                if (ms == null) {
+                    ms = it;
+                }
+                if (it.getInterfaceSubclass() == 0x06 && it.getInterfaceProtocol() == 0x50) {
+                    ms = it;
+                    break;
+                }
             }
         }
         if (ms == null) {
@@ -154,9 +161,6 @@ public final class UsbMassStorage {
                 }
                 sleep(700);
             }
-            if (!ready) {
-                sleep(400);
-            }
         }
         if (!ready) {
             throw new IOException("the drive never became ready");
@@ -167,7 +171,19 @@ public final class UsbMassStorage {
         }
         long lastLba = be32(capacity, 0);
         int blockLength = (int) be32(capacity, 4);
-        blocks = lastLba + 1;
+        if (lastLba == 0xFFFFFFFFL) {
+            // Drives larger than 2 TB require READ CAPACITY (16) (service action 0x10).
+            byte[] cap16 = new byte[32];
+            byte[] cb16 = new byte[16];
+            cb16[0] = (byte) 0x9E;
+            cb16[1] = 0x10;
+            cb16[13] = 32;
+            if (command(cb16, 32, true, cap16, 0)) {
+                lastLba = be64(cap16, 0);
+                blockLength = (int) be32(cap16, 8);
+            }
+        }
+        blocks = lastLba >= 0 && lastLba < Long.MAX_VALUE ? lastLba + 1 : 0;
         if (blockLength == 512 || blockLength == 4096 || blockLength == 2048 || blockLength == 1024) {
             blockSize = blockLength;
         }
@@ -188,7 +204,10 @@ public final class UsbMassStorage {
         return model;
     }
 
-    public void read(long lba, byte[] dst, int dstOffset, int length) throws IOException {
+    public synchronized void read(long lba, byte[] dst, int dstOffset, int length) throws IOException {
+        if (closed) {
+            throw new IOException("the drive is disconnected");
+        }
         int bs = blockSize;
         if (length % bs != 0) {
             throw new IOException("unaligned read");
@@ -201,7 +220,7 @@ public final class UsbMassStorage {
             try {
                 readOnce(lba + done, chunk, dst, dstOffset + done * bs, bytes);
             } catch (IOException e) {
-                if (maxTransfer > 8 * 1024) {
+                if (maxTransfer > 8 * 1024 && !closed) {
                     // some bridges cannot take a large transfer; shrink and try the same chunk
                     maxTransfer /= 2;
                     continue;
@@ -213,11 +232,14 @@ public final class UsbMassStorage {
     }
 
     /** True when the drive accepted a write command; some bridges and locked cards refuse. */
-    public boolean canWrite() {
-        return writable;
+    public synchronized boolean canWrite() {
+        return writable && !closed;
     }
 
-    public void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+    public synchronized void write(long lba, byte[] src, int srcOffset, int length) throws IOException {
+        if (closed) {
+            throw new IOException("the drive is disconnected");
+        }
         int bs = blockSize;
         if (length % bs != 0) {
             throw new IOException("unaligned write");
@@ -233,7 +255,7 @@ public final class UsbMassStorage {
             try {
                 writeOnce(lba + done, chunk, src, srcOffset + done * bs, bytes);
             } catch (IOException e) {
-                if (maxTransfer > 8 * 1024) {
+                if (maxTransfer > 8 * 1024 && writable && !closed) {
                     maxTransfer /= 2;
                     continue;
                 }
@@ -262,6 +284,9 @@ public final class UsbMassStorage {
             if (command(cb, bytes, false, src, offset)) {
                 return;
             }
+            if (!writable || !lastRetryable) {
+                break;
+            }
             sleep(120);
         }
         throw new IOException("the drive could not write sector " + lba + " (" + scsiDetail() + ")");
@@ -286,7 +311,10 @@ public final class UsbMassStorage {
         return sb.length() == 0 ? "no SCSI detail" : sb.toString();
     }
 
-    public void flush() throws IOException {
+    public synchronized void flush() throws IOException {
+        if (closed) {
+            return;
+        }
         byte[] cb = new byte[10];
         cb[0] = 0x35; // SYNCHRONIZE CACHE (10)
         if (!command(cb, 0, false, null, 0)) {
@@ -315,6 +343,9 @@ public final class UsbMassStorage {
             if (command(cb, bytes, true, dst, offset)) {
                 return;
             }
+            if (!lastRetryable) {
+                break;
+            }
             // unit attention / becoming ready: the drive clears it after one report, and a
             // drive that is still spinning up needs a few seconds before it answers at all
             sleep(attempt == 0 ? 120 : attempt * 900L);
@@ -324,9 +355,13 @@ public final class UsbMassStorage {
 
     private boolean command(byte[] cb, int dataLength, boolean dataIn, byte[] data, int dataOffset)
             throws IOException {
+        if (closed) {
+            throw new IOException("the drive is disconnected");
+        }
+        int cmdTag = tag++;
         byte[] cbw = new byte[CBW_SIZE];
         putLe32(cbw, 0, CBW_SIGNATURE);
-        putLe32(cbw, 4, tag++);
+        putLe32(cbw, 4, cmdTag);
         putLe32(cbw, 8, dataLength);
         cbw[12] = (byte) (dataIn ? 0x80 : 0x00);
         cbw[13] = (byte) lun;
@@ -355,20 +390,30 @@ public final class UsbMassStorage {
             throw new IOException("the drive stopped answering (timeout reading its status)");
         }
         if (u32(csw, 0) != CSW_SIGNATURE) {
+            recover();
             throw new IOException("bad status signature from the drive");
+        }
+        if (u32(csw, 4) != (cmdTag & 0xFFFFFFFFL)) {
+            recover();
+            throw new IOException("mismatched status tag from the drive");
         }
         int status = csw[12] & 0xFF;
         lastStatus = status;
         if (status == 0) {
+            lastRetryable = true;
             return true;
         }
         if (status == 2) {
             // phase error: reset the interface and let the caller retry
             clearHalt(in);
             clearHalt(out);
+            lastRetryable = true;
             return false;
         }
-        return senseSaysRetry();
+        // CHECK CONDITION: the command FAILED. Read sense to decide whether retrying helps,
+        // but ALWAYS return false so callers never treat uninitialized data as valid.
+        lastRetryable = senseSaysRetry();
+        return false;
     }
 
     private boolean senseSaysRetry() throws IOException {
@@ -388,6 +433,10 @@ public final class UsbMassStorage {
             lastSense = "sense key=0x" + Integer.toHexString(key)
                     + " asc=0x" + Integer.toHexString(asc)
                     + " ascq=0x" + Integer.toHexString(ascq);
+            if (key == 7) {
+                writable = false;
+                return false; // data protect (write-protected)
+            }
             if (key == 6) {
                 return true; // unit attention
             }
@@ -438,6 +487,7 @@ public final class UsbMassStorage {
 
     private void recover() {
         bomReset();
+        sleep(100);
         clearHalt(in);
         clearHalt(out);
         inSense = false;
@@ -451,7 +501,11 @@ public final class UsbMassStorage {
         }
     }
 
-    public void close() {
+    public synchronized void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
         try {
             conn.releaseInterface(iface);
         } catch (RuntimeException ignored) {
@@ -494,5 +548,9 @@ public final class UsbMassStorage {
     private static long be32(byte[] b, int o) {
         return ((long) (b[o] & 0xFF) << 24) | ((long) (b[o + 1] & 0xFF) << 16)
                 | ((long) (b[o + 2] & 0xFF) << 8) | ((long) (b[o + 3] & 0xFF));
+    }
+
+    private static long be64(byte[] b, int o) {
+        return (be32(b, o) << 32) | (be32(b, o + 4) & 0xFFFFFFFFL);
     }
 }

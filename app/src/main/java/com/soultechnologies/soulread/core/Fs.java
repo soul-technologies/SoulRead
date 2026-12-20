@@ -29,4 +29,14 @@ public interface Fs {
 
     /** Total size in bytes, or -1 when unknown. */
     long totalBytes();
+
+    /** Sector size in bytes, or 512 if unspecified. */
+    default int sectorSize() {
+        return 512;
+    }
+
+    /** Cluster (allocation unit) size in bytes, or 0 if unknown. */
+    default int clusterSize() {
+        return 0;
+    }
 }

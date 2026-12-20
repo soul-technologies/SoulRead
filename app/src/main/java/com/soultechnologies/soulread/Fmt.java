@@ -32,6 +32,20 @@ final class Fmt {
         return new SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.US).format(new Date(millis));
     }
 
+    static String duration(long millis) {
+        if (millis < 0) {
+            return "--:--";
+        }
+        long totalSec = millis / 1000L;
+        long sec = totalSec % 60L;
+        long min = (totalSec / 60L) % 60L;
+        long hrs = totalSec / 3600L;
+        if (hrs > 0) {
+            return String.format(Locale.US, "%d:%02d:%02d", hrs, min, sec);
+        }
+        return String.format(Locale.US, "%02d:%02d", min, sec);
+    }
+
     /** "audio", "video", "image" or "doc": what the app can do with a file. */
     static String kindOf(String name) {
         String mime = mimeOf(name);
@@ -52,9 +66,67 @@ final class Fmt {
         return kind.equals("audio") || kind.equals("video");
     }
 
-    static String mimeOf(String name) {
+    static boolean isImage(String name) {
+        return kindOf(name).equals("image");
+    }
+
+    static String extOf(String name) {
+        if (name == null) {
+            return "";
+        }
         int dot = name.lastIndexOf('.');
-        String ext = dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.US) : "";
+        return dot >= 0 ? name.substring(dot + 1).toLowerCase(Locale.US) : "";
+    }
+
+    static boolean isPdf(String name) {
+        return "pdf".equals(extOf(name));
+    }
+
+    static boolean isZip(String name) {
+        return "zip".equals(extOf(name));
+    }
+
+    static boolean isTextFile(String name) {
+        switch (extOf(name)) {
+            case "txt":
+            case "md":
+            case "log":
+            case "csv":
+            case "json":
+            case "xml":
+            case "html":
+            case "htm":
+            case "ini":
+            case "cfg":
+            case "conf":
+            case "properties":
+            case "yaml":
+            case "yml":
+            case "java":
+            case "kt":
+            case "py":
+            case "js":
+            case "ts":
+            case "css":
+            case "sql":
+            case "sh":
+            case "bat":
+            case "c":
+            case "cpp":
+            case "h":
+            case "srt":
+            case "vtt":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    static String mimeOf(String name) {
+        if (name == null) {
+            return "application/octet-stream";
+        }
+        String ext = extOf(name);
         switch (ext) {
             case "jpg":
             case "jpeg":
@@ -65,7 +137,16 @@ final class Fmt {
                 return "image/gif";
             case "webp":
                 return "image/webp";
+            case "bmp":
+                return "image/bmp";
+            case "heic":
+                return "image/heic";
+            case "heif":
+                return "image/heif";
+            case "svg":
+                return "image/svg+xml";
             case "mp4":
+            case "m4v":
                 return "video/mp4";
             case "mkv":
                 return "video/x-matroska";
@@ -73,22 +154,70 @@ final class Fmt {
                 return "video/x-msvideo";
             case "mov":
                 return "video/quicktime";
+            case "webm":
+                return "video/webm";
+            case "3gp":
+                return "video/3gpp";
             case "mp3":
                 return "audio/mpeg";
             case "m4a":
+            case "aac":
                 return "audio/mp4";
+            case "flac":
+                return "audio/flac";
+            case "opus":
+                return "audio/opus";
             case "wav":
                 return "audio/wav";
             case "ogg":
                 return "audio/ogg";
+            case "wma":
+                return "audio/x-ms-wma";
             case "pdf":
                 return "application/pdf";
+            case "epub":
+                return "application/epub+zip";
+            case "rtf":
+                return "application/rtf";
             case "txt":
             case "md":
             case "log":
+            case "ini":
+            case "cfg":
+            case "conf":
+            case "properties":
+            case "yaml":
+            case "yml":
+            case "java":
+            case "kt":
+            case "py":
+            case "js":
+            case "ts":
+            case "css":
+            case "sql":
+            case "sh":
+            case "bat":
+            case "c":
+            case "cpp":
+            case "h":
+            case "srt":
+            case "vtt":
                 return "text/plain";
+            case "csv":
+                return "text/csv";
+            case "json":
+                return "application/json";
+            case "xml":
+                return "application/xml";
+            case "html":
+            case "htm":
+                return "text/html";
             case "zip":
                 return "application/zip";
+            case "tar":
+                return "application/x-tar";
+            case "gz":
+                return "application/gzip";
             case "rar":
                 return "application/x-rar-compressed";
             case "7z":

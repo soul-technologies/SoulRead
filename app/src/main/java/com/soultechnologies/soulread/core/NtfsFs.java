@@ -96,6 +96,16 @@ public final class NtfsFs implements Fs {
         return -1;
     }
 
+    @Override
+    public int sectorSize() {
+        return bytesPerSector;
+    }
+
+    @Override
+    public int clusterSize() {
+        return clusterSize;
+    }
+
     private String readLabel() {
         try {
             Record r = record(3);
@@ -162,12 +172,12 @@ public final class NtfsFs implements Fs {
         if (end > root.length) {
             end = root.length;
         }
-        enumerate(root, start, end, ia, out, 0);
+        enumerate(root, start, end, ia, out, 0, new java.util.HashSet<Long>());
         return out;
     }
 
-    private void enumerate(byte[] buf, int start, int end, Attr ia, List<FsEntry> out, int depth)
-            throws IOException {
+    private void enumerate(byte[] buf, int start, int end, Attr ia, List<FsEntry> out, int depth,
+                           java.util.Set<Long> visited) throws IOException {
         if (depth > 8) {
             return;
         }
@@ -182,18 +192,20 @@ public final class NtfsFs implements Fs {
             }
             if ((entryFlags & 0x01) != 0) {
                 long vcn = Bytes.u64(buf, pos + entryLen - 8);
-                byte[] indx = readIndexRecord(ia, vcn);
-                if (indx != null) {
-                    int ih = 24;
-                    long eo = Bytes.u32(indx, ih);
-                    long il = Bytes.u32(indx, ih + 4);
-                    int s = ih + (int) eo;
-                    int e = ih + (int) il;
-                    if (e > indx.length) {
-                        e = indx.length;
-                    }
-                    if (s >= 0 && s < e) {
-                        enumerate(indx, s, e, ia, out, depth + 1);
+                if (visited.add(vcn)) {
+                    byte[] indx = readIndexRecord(ia, vcn);
+                    if (indx != null) {
+                        int ih = 24;
+                        long eo = Bytes.u32(indx, ih);
+                        long il = Bytes.u32(indx, ih + 4);
+                        int s = ih + (int) eo;
+                        int e = ih + (int) il;
+                        if (e > indx.length) {
+                            e = indx.length;
+                        }
+                        if (s >= 0 && s < e) {
+                            enumerate(indx, s, e, ia, out, depth + 1, visited);
+                        }
                     }
                 }
             }
@@ -214,8 +226,11 @@ public final class NtfsFs implements Fs {
             return null;
         }
         byte[] rec = new byte[indexBufferSize];
+        // On volumes where clusterSize > indexBufferSize (e.g. 8KB-64KB clusters),
+        // NTFS subnode VCNs are counted in 512-byte blocks instead of clusters.
+        long unit = clusterSize > indexBufferSize ? 512L : clusterSize;
         try {
-            ia.runs.read(dev, clusterSize, vcn * clusterSize, rec, 0, indexBufferSize);
+            ia.runs.read(dev, clusterSize, vcn * unit, rec, 0, indexBufferSize);
         } catch (IOException e) {
             return null;
         }
@@ -418,9 +433,10 @@ public final class NtfsFs implements Fs {
                 if (len < 26 || off + len > data.length) {
                     break;
                 }
+                int attrNameLen = data[off + 6] & 0xFF;
                 long baseRef = Bytes.u64(data, off + 16) & 0xFFFFFFFFFFFFL;
                 int id = Bytes.u16(data, off + 24);
-                if (type == ATTR_DATA && baseRef != rec.number) {
+                if (type == ATTR_DATA && attrNameLen == 0 && baseRef != rec.number) {
                     Record ext = record(baseRef);
                     if (ext != null) {
                         for (Attr a : ext.attrs) {
@@ -542,19 +558,37 @@ public final class NtfsFs implements Fs {
                     ? Bytes.utf16le(raw, off + nameOff, nameLen)
                     : "";
             if (!nonResident) {
-                valueLength = (int) Bytes.u32(raw, off + 16);
-                valueOffset = Bytes.u16(raw, off + 20);
-                // the value offset is counted from the start of the attribute record
-                valueStart = off + valueOffset;
+                int vl = (int) Bytes.u32(raw, off + 16);
+                int vo = Bytes.u16(raw, off + 20);
+                int vs = off + vo;
+                if (vl < 0 || vs < 0 || vs + vl > raw.length) {
+                    valueLength = 0;
+                    valueOffset = 0;
+                    valueStart = 0;
+                } else {
+                    valueLength = vl;
+                    valueOffset = vo;
+                    valueStart = vs;
+                }
                 value = raw;
                 runs = null;
                 dataSize = valueLength;
                 lowestVcn = 0;
-            } else {
+            } else if (off + 56 <= raw.length) {
                 lowestVcn = Bytes.u64(raw, off + 16);
                 int runOff = Bytes.u16(raw, off + 32);
                 dataSize = Bytes.u64(raw, off + 48);
-                runs = RunList.decode(raw, off + runOff, off + len);
+                runs = (runOff > 0 && off + runOff <= off + len)
+                        ? RunList.decode(raw, off + runOff, off + len)
+                        : new RunList();
+                value = null;
+                valueOffset = 0;
+                valueStart = 0;
+                valueLength = 0;
+            } else {
+                lowestVcn = 0;
+                dataSize = 0;
+                runs = new RunList();
                 value = null;
                 valueOffset = 0;
                 valueStart = 0;
@@ -564,7 +598,9 @@ public final class NtfsFs implements Fs {
 
         byte[] resident() {
             byte[] out = new byte[valueLength];
-            System.arraycopy(value, valueStart, out, 0, valueLength);
+            if (valueLength > 0 && value != null) {
+                System.arraycopy(value, valueStart, out, 0, valueLength);
+            }
             return out;
         }
     }

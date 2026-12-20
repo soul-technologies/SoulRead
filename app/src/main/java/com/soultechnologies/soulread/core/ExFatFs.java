@@ -105,6 +105,16 @@ public final class ExFatFs implements WritableFs {
     }
 
     @Override
+    public int sectorSize() {
+        return bytesPerSector;
+    }
+
+    @Override
+    public int clusterSize() {
+        return clusterSize;
+    }
+
+    @Override
     public long freeBytes() {
         if (percentInUse < 0 || percentInUse > 100) {
             return -1;
@@ -135,8 +145,14 @@ public final class ExFatFs implements WritableFs {
         long index = byteOffset / 4096;
         byte[] chunk = fatCache.get(index);
         if (chunk == null) {
+            long totalBytes = dev.blockCount() * (long) dev.blockSize();
+            long pageStart = index * 4096;
+            int want = (int) Math.min(4096, Math.max(0, totalBytes - pageStart));
+            if (want < 4) {
+                throw new IOException("exFAT FAT offset past end of volume");
+            }
             byte[] buf = new byte[4096];
-            reader.readBytes(index * 4096, buf, 0, 4096);
+            reader.readBytes(pageStart, buf, 0, want);
             fatCache.put(index, buf);
             chunk = buf;
         }
@@ -147,9 +163,27 @@ public final class ExFatFs implements WritableFs {
         return value;
     }
 
+    private List<Long> dirClusters(FsEntry dir) throws IOException {
+        long start = dir == null ? rootCluster : dir.id;
+        boolean contiguous = dir != null && (dir.flags & 2) != 0;
+        if (contiguous && dir.size > 0) {
+            long count = (dir.size + clusterSize - 1) / clusterSize;
+            List<Long> out = new ArrayList<>();
+            for (long k = 0; k < count && start + k < clusterCount + 2; k++) {
+                out.add(start + k);
+            }
+            return out;
+        }
+        return chain(start);
+    }
+
     private byte[] readDirectory(long startCluster) throws IOException {
+        return readClusters(chain(startCluster));
+    }
+
+    private byte[] readClusters(List<Long> clusters) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        for (long c : chain(startCluster)) {
+        for (long c : clusters) {
             byte[] buf = new byte[clusterSize];
             dev.read(clusterToSector(c), buf, 0, clusterSize);
             out.write(buf, 0, buf.length);
@@ -169,7 +203,7 @@ public final class ExFatFs implements WritableFs {
         if (start < 2) {
             return new ArrayList<>();
         }
-        byte[] data = readDirectory(start);
+        byte[] data = readClusters(dirClusters(dir));
         List<FsEntry> out = new ArrayList<>();
         int i = 0;
         while (i + 32 <= data.length) {
@@ -214,7 +248,7 @@ public final class ExFatFs implements WritableFs {
                 continue;
             }
             boolean isDir = (attr & 0x10) != 0;
-            long size = isDir ? 0 : Math.min(dataLength, Long.MAX_VALUE);
+            long size = Math.min(dataLength, Long.MAX_VALUE);
             int entryFlags = noFatChain ? 2 : 0;
             FsEntry listed = new FsEntry(entryName, isDir, size, exfatTime(modified), firstCluster, entryFlags);
             listed.parent = dir;
@@ -230,7 +264,7 @@ public final class ExFatFs implements WritableFs {
         if (packed == 0) {
             return 0L;
         }
-        int second = packed & 0x1F;
+        int second = (packed & 0x1F) * 2;
         int minute = (packed >> 5) & 0x3F;
         int hour = (packed >> 11) & 0x1F;
         int day = (packed >> 16) & 0x1F;
@@ -308,11 +342,17 @@ public final class ExFatFs implements WritableFs {
     private long freeHint = 2;
 
     public boolean writable() {
-        return dev.writable();
+        return dev.writable() && bytesPerSector % dev.blockSize() == 0;
     }
 
     public String writeRefusal() {
-        return dev.writable() ? null : "the drive is open read-only";
+        if (!dev.writable()) {
+            return "the drive is open read-only";
+        }
+        if (bytesPerSector % dev.blockSize() != 0) {
+            return "unsupported sector size for writing on this device";
+        }
+        return null;
     }
 
     /** Reads the allocation bitmap's location and the upcase table the name hash needs. */
@@ -347,10 +387,11 @@ public final class ExFatFs implements WritableFs {
         byte[] raw = readStream(startCluster, (int) Math.min(length, 128 * 1024));
         int[] table = new int[65536];
         int index = 0;
-        for (int c = 0; c < 65536 && index + 1 < raw.length / 2; c++) {
+        int words = raw.length / 2;
+        for (int c = 0; c < 65536 && index < words; c++) {
             int v = Bytes.u16(raw, index * 2);
             index++;
-            if (v == 0xFFFF && index + 1 < raw.length / 2) {
+            if (v == 0xFFFF && index < words) {
                 int count = Bytes.u16(raw, index * 2);
                 index++;
                 for (int k = 0; k < count && c < 65536; k++, c++) {
@@ -476,6 +517,7 @@ public final class ExFatFs implements WritableFs {
                     bitSet(runStart + k, true);
                     zeroClusterEx(runStart + k);
                 }
+                freeHint = runStart + count;
                 return runStart;
             }
         }
@@ -594,33 +636,68 @@ public final class ExFatFs implements WritableFs {
     }
 
     private void addEntrySet(FsEntry dir, byte[] entries) throws IOException {
-        long start = dir == null ? rootCluster : dir.id;
-        byte[] data = readDirectory(start);
+        List<Long> clusters = dirClusters(dir);
+        byte[] data = readClusters(clusters);
         boolean grew = false;
         int at = findFreeSlots(data, entries.length / 32);
         if (at < 0) {
             grew = true;
-            long last = start;
-            java.util.List<Long> chain = chain(start);
-            if (!chain.isEmpty()) {
-                last = chain.get(chain.size() - 1);
+            if (dir != null && (dir.flags & 2) != 0) {
+                // Convert a contiguous directory to FAT-chained before appending a cluster.
+                for (int i = 0; i < clusters.size(); i++) {
+                    setNext(clusters.get(i), i + 1 < clusters.size() ? clusters.get(i + 1) : -1);
+                }
+                clearNoFatChainFlag(dir);
             }
+            long last = clusters.get(clusters.size() - 1);
             long extra = allocRun(1);
             setNext(last, extra);
             setNext(extra, -1);
+            clusters.add(extra);
             byte[] grown = new byte[data.length + clusterSize];
             System.arraycopy(data, 0, grown, 0, data.length);
             data = grown;
             at = data.length - clusterSize;
         }
         System.arraycopy(entries, 0, data, at, entries.length);
-        java.util.List<Long> chain = chain(start);
-        for (int i = 0; i < chain.size(); i++) {
-            dev.write(clusterToSector(chain.get(i)), data, i * clusterSize, clusterSize);
+        for (int i = 0; i < clusters.size(); i++) {
+            dev.write(clusterToSector(clusters.get(i)), data, i * clusterSize, clusterSize);
         }
         if (grew) {
             // a folder that grew has to say so in the entry that points at it
-            setDirectorySize(dir, (long) chain.size() * clusterSize);
+            setDirectorySize(dir, (long) clusters.size() * clusterSize);
+        }
+    }
+
+    private void clearNoFatChainFlag(FsEntry dir) throws IOException {
+        if (dir == null) {
+            return;
+        }
+        List<Long> clusters = dirClusters(dir.parent);
+        byte[] data = readClusters(clusters);
+        int i = 0;
+        while (i + 64 <= data.length) {
+            int type = data[i] & 0xFF;
+            if (type != 0x85) {
+                i += 32;
+                continue;
+            }
+            int secondary = data[i + 1] & 0xFF;
+            int setBytes = (1 + secondary) * 32;
+            int stream = i + 32;
+            if (stream + 32 <= data.length && (data[stream] & 0xFF) == 0xC0
+                    && Bytes.u32(data, stream + 20) == dir.id) {
+                data[stream + 1] = (byte) (data[stream + 1] & ~0x02);
+                int sum = setChecksumAt(data, i, 1 + secondary);
+                data[i + 2] = (byte) (sum & 0xFF);
+                data[i + 3] = (byte) ((sum >> 8) & 0xFF);
+                int index = i / clusterSize;
+                if (index < clusters.size()) {
+                    dev.write(clusterToSector(clusters.get(index)), data, index * clusterSize, clusterSize);
+                }
+                return;
+            }
+            i += setBytes;
         }
     }
 
@@ -655,9 +732,8 @@ public final class ExFatFs implements WritableFs {
         if (dir == null) {
             return;
         }
-        long parentStart = dir.parent == null ? rootCluster : dir.parent.id;
-        java.util.List<Long> clusters = chain(parentStart);
-        byte[] data = readDirectory(parentStart);
+        java.util.List<Long> clusters = dirClusters(dir.parent);
+        byte[] data = readClusters(clusters);
         int i = 0;
         while (i + 64 <= data.length) {
             int type = data[i] & 0xFF;
@@ -703,8 +779,19 @@ public final class ExFatFs implements WritableFs {
         }
         long clusters = size == 0 ? 0 : (size + clusterSize - 1) / clusterSize;
         long first = clusters == 0 ? 0 : allocRun(clusters);
-        byte[] entries = buildEntrySet(name, false, first, size);
-        addEntrySet(dir, entries);
+        try {
+            byte[] entries = buildEntrySet(name, false, first, size);
+            addEntrySet(dir, entries);
+        } catch (IOException e) {
+            if (first >= 2) {
+                try {
+                    freeRun(first, clusters);
+                } catch (IOException ignored) {
+                    // keep original error
+                }
+            }
+            throw e;
+        }
         FsEntry entry = new FsEntry(name, false, size, System.currentTimeMillis(), first, 2);
         entry.parent = dir;
         return entry;
@@ -770,8 +857,8 @@ public final class ExFatFs implements WritableFs {
                 throw new IOException("the folder is not empty");
             }
         }
-        long start = dir == null ? rootCluster : dir.id;
-        byte[] data = readDirectory(start);
+        List<Long> dirChain = dirClusters(dir);
+        byte[] data = readClusters(dirChain);
         for (int off = 0; off + 32 <= data.length; off += 32) {
             int type = data[off] & 0xFF;
             if (type == 0x00) {
@@ -784,6 +871,7 @@ public final class ExFatFs implements WritableFs {
             StringBuilder name = new StringBuilder();
             long firstCluster = 0;
             long size = 0;
+            boolean noFatChain = false;
             for (int e = 1; e <= secondary; e++) {
                 int at = off + e * 32;
                 if (at + 32 > data.length) {
@@ -791,6 +879,7 @@ public final class ExFatFs implements WritableFs {
                 }
                 int t = data[at] & 0xFF;
                 if (t == 0xC0) {
+                    noFatChain = (data[at + 1] & 0x02) != 0;
                     firstCluster = Bytes.u32(data, at + 20);
                     size = Bytes.u64(data, at + 24);
                 } else if (t == 0xC1) {
@@ -809,18 +898,213 @@ public final class ExFatFs implements WritableFs {
                         data[at] = (byte) (data[at] & 0x7F);
                     }
                 }
-                java.util.List<Long> chain = chain(start);
-                for (int i = 0; i < chain.size(); i++) {
-                    dev.write(clusterToSector(chain.get(i)), data, i * clusterSize, clusterSize);
+                for (int i = 0; i < dirChain.size(); i++) {
+                    dev.write(clusterToSector(dirChain.get(i)), data, i * clusterSize, clusterSize);
                 }
                 if (firstCluster >= 2) {
-                    long clusters = entry.directory ? 1 : (size + clusterSize - 1) / clusterSize;
-                    freeRun(firstCluster, clusters);
+                    if (noFatChain) {
+                        long clusters = (size + clusterSize - 1) / clusterSize;
+                        if (clusters > 0) {
+                            freeRun(firstCluster, clusters);
+                        }
+                    } else {
+                        // FAT-chained file or multi-cluster directory: walk chain so we never
+                        // free clusters belonging to another file.
+                        List<Long> used = chain(firstCluster);
+                        loadWriteStructures();
+                        for (long c : used) {
+                            bitSet(c, false);
+                            setNext(c, 0);
+                        }
+                    }
                 }
                 return;
             }
         }
         throw new IOException("could not find " + entry.name + " to delete it");
+    }
+
+    @Override
+    public FsEntry rename(FsEntry dir, FsEntry entry, String newName) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        String trimmed = newName == null ? "" : newName.trim();
+        if (trimmed.isEmpty() || trimmed.equals(".") || trimmed.equals("..")) {
+            throw new IOException("invalid name");
+        }
+        if (trimmed.equals(entry.name)) {
+            return entry;
+        }
+        boolean caseOnly = trimmed.equalsIgnoreCase(entry.name);
+        if (!caseOnly) {
+            for (FsEntry e : list(dir)) {
+                if (e.name.equalsIgnoreCase(trimmed)) {
+                    throw new IOException("يوجد ملف أو فولدر بنفس الاسم بالفعل");
+                }
+            }
+        }
+        loadWriteStructures();
+        List<Long> dirChain = dirClusters(dir);
+        byte[] data = readClusters(dirChain);
+        int off = findEntrySetOffset(data, entry.name);
+        if (off < 0) {
+            throw new IOException("could not find " + entry.name);
+        }
+        int oldSecondary = data[off + 1] & 0xFF;
+        byte[] newSet = rebuildEntrySet(data, off, oldSecondary, trimmed);
+        if (newSet.length == (1 + oldSecondary) * 32) {
+            // Same slot count: update cleanly in place
+            System.arraycopy(newSet, 0, data, off, newSet.length);
+            int clusterIdx = off / clusterSize;
+            if (clusterIdx < dirChain.size()) {
+                dev.write(clusterToSector(dirChain.get(clusterIdx)), data, clusterIdx * clusterSize, clusterSize);
+            }
+        } else {
+            // Write new entry set first, then clear old entry set's active bit
+            addEntrySet(dir, newSet);
+            List<Long> refreshedChain = dirClusters(dir);
+            byte[] refreshedData = readClusters(refreshedChain);
+            int oldOff = findEntrySetOffset(refreshedData, entry.name);
+            if (oldOff >= 0) {
+                int sec = refreshedData[oldOff + 1] & 0xFF;
+                for (int e = 0; e <= sec && oldOff + (e + 1) * 32 <= refreshedData.length; e++) {
+                    refreshedData[oldOff + e * 32] = (byte) (refreshedData[oldOff + e * 32] & 0x7F);
+                }
+                int clusterIdx = oldOff / clusterSize;
+                if (clusterIdx < refreshedChain.size()) {
+                    dev.write(clusterToSector(refreshedChain.get(clusterIdx)), refreshedData, clusterIdx * clusterSize, clusterSize);
+                }
+            }
+        }
+        FsEntry out = new FsEntry(trimmed, entry.directory, entry.size, entry.modifiedMillis, entry.id, entry.flags);
+        out.parent = dir;
+        return out;
+    }
+
+    @Override
+    public FsEntry move(FsEntry fromDir, FsEntry entry, FsEntry toDir) throws IOException {
+        if (!writable()) {
+            throw new IOException(writeRefusal());
+        }
+        long fromId = fromDir == null ? rootCluster : fromDir.id;
+        long toId = toDir == null ? rootCluster : toDir.id;
+        if (fromId == toId) {
+            return entry;
+        }
+        if (entry.directory) {
+            if (entry.id == toId) {
+                throw new IOException("لا يمكن نقل الفولدر داخل نفسه");
+            }
+            FsEntry walk = toDir;
+            int guard = 0;
+            while (walk != null && guard++ < 64) {
+                if (walk.id == entry.id) {
+                    throw new IOException("لا يمكن نقل الفولدر داخل أحد فروعه");
+                }
+                walk = walk.parent;
+            }
+        }
+        for (FsEntry e : list(toDir)) {
+            if (e.name.equalsIgnoreCase(entry.name)) {
+                throw new IOException("يوجد عنصر بنفس الاسم في المجلد الهدف");
+            }
+        }
+        loadWriteStructures();
+        List<Long> fromChain = dirClusters(fromDir);
+        byte[] fromData = readClusters(fromChain);
+        int off = findEntrySetOffset(fromData, entry.name);
+        if (off < 0) {
+            throw new IOException("could not find " + entry.name);
+        }
+        int secondary = fromData[off + 1] & 0xFF;
+        byte[] copySet = new byte[(1 + secondary) * 32];
+        System.arraycopy(fromData, off, copySet, 0, copySet.length);
+
+        // Add to destination FIRST so failure never drops the entry
+        addEntrySet(toDir, copySet);
+
+        // Clear active bit on source entry set (without freeing clusters)
+        for (int e = 0; e <= secondary && off + (e + 1) * 32 <= fromData.length; e++) {
+            fromData[off + e * 32] = (byte) (fromData[off + e * 32] & 0x7F);
+        }
+        int clusterIdx = off / clusterSize;
+        if (clusterIdx < fromChain.size()) {
+            dev.write(clusterToSector(fromChain.get(clusterIdx)), fromData, clusterIdx * clusterSize, clusterSize);
+        }
+        FsEntry out = new FsEntry(entry.name, entry.directory, entry.size, entry.modifiedMillis, entry.id, entry.flags);
+        out.parent = toDir;
+        return out;
+    }
+
+    private int findEntrySetOffset(byte[] data, String targetName) {
+        int i = 0;
+        while (i + 32 <= data.length) {
+            int type = data[i] & 0xFF;
+            if (type == 0x00) {
+                i += 32;
+                continue;
+            }
+            if (type != 0x85) {
+                i += 32;
+                continue;
+            }
+            int secondary = data[i + 1] & 0xFF;
+            StringBuilder name = new StringBuilder();
+            int nameLength = 0;
+            for (int e = 1; e <= secondary; e++) {
+                int at = i + e * 32;
+                if (at + 32 > data.length) {
+                    break;
+                }
+                int t = data[at] & 0xFF;
+                if (t == 0xC0) {
+                    nameLength = data[at + 3] & 0xFF;
+                } else if (t == 0xC1) {
+                    if (name.length() < nameLength) {
+                        int chars = Math.min(15, nameLength - name.length());
+                        name.append(Bytes.utf16le(data, at + 2, chars));
+                    }
+                }
+            }
+            if (name.toString().equals(targetName)) {
+                return i;
+            }
+            i += (1 + secondary) * 32;
+        }
+        return -1;
+    }
+
+    private byte[] rebuildEntrySet(byte[] data, int off, int oldSecondary, String newName) {
+        int nameEntries = (newName.length() + 14) / 15;
+        int totalEntries = 2 + nameEntries;
+        byte[] out = new byte[totalEntries * 32];
+        // Copy File Directory Entry (0x85) preserving attributes & timestamps
+        System.arraycopy(data, off, out, 0, 32);
+        out[0] = (byte) 0x85;
+        out[1] = (byte) (1 + nameEntries);
+        // Copy Stream Extension Entry (0xC0) preserving flags, lengths & firstCluster
+        System.arraycopy(data, off + 32, out, 32, 32);
+        out[32] = (byte) 0xC0;
+        out[32 + 3] = (byte) (newName.length() & 0xFF);
+        int hash = nameHash(newName);
+        out[32 + 4] = (byte) (hash & 0xFF);
+        out[32 + 5] = (byte) ((hash >> 8) & 0xFF);
+        // Write File Name Entries (0xC1)
+        for (int e = 0; e < nameEntries; e++) {
+            int at = (2 + e) * 32;
+            out[at] = (byte) 0xC1;
+            for (int i = 0; i < 15; i++) {
+                int idx = e * 15 + i;
+                char ch = idx < newName.length() ? newName.charAt(idx) : 0;
+                out[at + 2 + i * 2] = (byte) (ch & 0xFF);
+                out[at + 3 + i * 2] = (byte) ((ch >> 8) & 0xFF);
+            }
+        }
+        int sum = setChecksum(out, totalEntries);
+        out[2] = (byte) (sum & 0xFF);
+        out[3] = (byte) ((sum >> 8) & 0xFF);
+        return out;
     }
 
     /** Streams an exFAT file, contiguous or FAT-chained. */

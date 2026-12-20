@@ -15,6 +15,12 @@ public interface WritableFs extends Fs {
     /** Deletes a file or an empty directory from {@code dir}. */
     void delete(FsEntry dir, FsEntry entry) throws IOException;
 
+    /** Renames a file or directory inside {@code dir}. */
+    FsEntry rename(FsEntry dir, FsEntry entry, String newName) throws IOException;
+
+    /** Moves a file or directory from {@code fromDir} to {@code toDir}. */
+    FsEntry move(FsEntry fromDir, FsEntry entry, FsEntry toDir) throws IOException;
+
     /** True when writing is allowed; when it is not, {@link #writeRefusal()} says why. */
     boolean writable();
 

@@ -129,7 +129,7 @@ public final class RunList {
         long endByte = startByte + length;
         long lastLba = (endByte + bs - 1) / bs;
         int blocks = (int) (lastLba - firstLba);
-        if (blocks * bs > 4 * 1024 * 1024) {
+        if ((long) blocks * bs > 4L * 1024 * 1024) {
             // large unaligned read: do it block by block
             byte[] one = new byte[bs];
             int done = 0;

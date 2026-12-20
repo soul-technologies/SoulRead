@@ -53,6 +53,9 @@ public final class PartitionTable {
                 // not walk. Windows does not format an external disk that way.
                 continue;
             }
+            if (start == 0 || start >= dev.blockCount() || count > dev.blockCount() - start) {
+                continue;
+            }
             out.add(new Volume("MBR", i + 1, start, count, mbrTypeName(type), ""));
         }
         if (out.isEmpty()) {
@@ -84,7 +87,7 @@ public final class PartitionTable {
         }
         long bytes = entryCount * entrySize;
         int blocks = (int) ((bytes + bs - 1) / bs);
-        if (entryLba + blocks > dev.blockCount()) {
+        if (entryLba < 0 || entryLba >= dev.blockCount() || blocks > dev.blockCount() - entryLba) {
             return out;
         }
         byte[] table = new byte[blocks * bs];
@@ -103,7 +106,7 @@ public final class PartitionTable {
             }
             long first = Bytes.u64(table, off + 32);
             long last = Bytes.u64(table, off + 40);
-            if (last < first) {
+            if (first <= 0 || last < first || last >= dev.blockCount()) {
                 continue;
             }
             String name = Bytes.utf16le(table, off + 56, 36);
