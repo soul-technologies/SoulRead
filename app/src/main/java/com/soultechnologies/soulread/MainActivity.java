@@ -192,6 +192,11 @@ public final class MainActivity extends Activity {
     /** The row the keyboard and mouse are pointing at, -1 when nothing is. */
     private int cursorRow = -1;
     private final Set<Integer> hidAsked = new HashSet<>();
+    private MtpBrowser mtp;
+    private boolean mtpMode;
+    private String mtpName = "";
+    private final ArrayDeque<Integer> mtpStack = new ArrayDeque<>();
+    private final ArrayDeque<String> mtpNames = new ArrayDeque<>();
     private UsbHid hidKeyboard;
     private UsbHid hidMouse;
     private VolumeInfo pendingJumpVolume;
@@ -228,6 +233,9 @@ public final class MainActivity extends Activity {
         VolumeInfo volume;
         String indexPath;
         VolumeInfo indexVolume;
+        /** >= 0 when this row came from a phone or camera in file-transfer mode. */
+        int mtpHandle = -1;
+        boolean mtpStorage;
     }
 
     private WritableFs activeWriter() {
@@ -281,6 +289,10 @@ public final class MainActivity extends Activity {
                 usbNote("permission answer granted=" + granted + " " + usbSummary(d));
                 if (granted) {
                     attachHid();
+                    if (d != null && MtpBrowser.isMtp(d)) {
+                        openMtp(d);
+                        return;
+                    }
                     if (d != null && !UsbMassStorage.isMassStorage(d)) {
                         // a keyboard or a mouse: it is open now, nothing to mount
                         return;
@@ -1895,6 +1907,13 @@ public final class MainActivity extends Activity {
     }
 
     private void updatePath() {
+        if (mtpMode) {
+            String where = mtpNames.isEmpty() ? "" : TextUtils.join(" / ", mtpNames);
+            pathView.setText(mtpName + (where.isEmpty() ? "" : "  " + where));
+            statusView.setText(rows.size() + " عنصر • MTP");
+            updateBackCallback();
+            return;
+        }
         if (showingVolumes) {
             pathView.setText("الأقسام الموجودة على " + UsbKind.arabic(driveKind()));
             String model = storage == null ? "" : storage.model().trim();
@@ -1950,6 +1969,17 @@ public final class MainActivity extends Activity {
         }
         UsbDevice d = firstMassStorage();
         if (d == null) {
+            UsbDevice phone = firstMtpDevice();
+            if (phone != null) {
+                if (usb.hasPermission(phone)) {
+                    openMtp(phone);
+                } else {
+                    askForInputPermission(phone);
+                    showIdle("موصول " + deviceName(phone)
+                            + ". وافق على إذن USB وهيفتح، واختار «نقل الملفات» على شاشته.");
+                }
+                return;
+            }
             UsbDevice other = firstOtherDevice();
             if (other != null) {
                 showIdle("موصول " + UsbKind.arabic(usbKindLabel(other))
@@ -2176,6 +2206,233 @@ public final class MainActivity extends Activity {
             hidMouse = null;
         }
         cursorRow = -1;
+    }
+
+    /** The first phone or camera in file-transfer mode on the cable. */
+    private UsbDevice firstMtpDevice() {
+        if (usb == null) {
+            return null;
+        }
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            if (MtpBrowser.isMtp(d)) {
+                return d;
+            }
+        }
+        return null;
+    }
+
+    private void openMtp(final UsbDevice d) {
+        if (mtp != null || d == null || usb == null) {
+            return;
+        }
+        showBusy("بفتح الموبايل…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                final MtpBrowser browser;
+                try {
+                    browser = MtpBrowser.open(usb, d);
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isAlive()) return;
+                            showIdle("مش قادر أفتح الموبايل أو الكاميرا.\n" + e.getMessage()
+                                    + "\n\nاتأكد إن الشاشة على الموبايل مختارة «نقل الملفات» مش «شحن».");
+                        }
+                    });
+                    return;
+                }
+                final String name = deviceName(d);
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) {
+                            browser.close();
+                            return;
+                        }
+                        mtp = browser;
+                        mtpMode = true;
+                        mtpName = name;
+                        mtpStack.clear();
+                        mtpNames.clear();
+                        showMtpList();
+                    }
+                });
+            }
+        });
+    }
+
+    private String deviceName(UsbDevice d) {
+        try {
+            String p = d.getProductName();
+            if (p != null && !p.trim().isEmpty()) {
+                return p.trim();
+            }
+        } catch (SecurityException ignored) {
+        }
+        return "موبايل أو كاميرا";
+    }
+
+    /** Show one level: the storage units at the top, then the objects under a folder. */
+    private void showMtpList() {
+        showingVolumes = false;
+        mtpMode = true;
+        busyPanel.setVisibility(View.GONE);
+        idlePanel.setVisibility(View.GONE);
+        listPanel.setVisibility(View.VISIBLE);
+        searchInput.setVisibility(View.GONE);
+        scopeBar.setVisibility(View.GONE);
+        chipBar.setVisibility(View.GONE);
+        writeBar.setVisibility(View.GONE);
+        rows.clear();
+        currentEntries.clear();
+        final int parent = mtpStack.isEmpty() ? 0 : mtpStack.peek();
+        showBusy("بقرا الملفات…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                final List<MtpBrowser.Entry> found = new ArrayList<>();
+                String problem = null;
+                try {
+                    if (mtp == null) {
+                        problem = "the phone went away";
+                    }
+                    if (mtp != null) {
+                        found.addAll(parent == 0 ? mtp.storages() : mtp.list(parent));
+                    }
+                } catch (RuntimeException e) {
+                    problem = String.valueOf(e.getMessage());
+                }
+                final String issue = problem;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) return;
+                        if (issue != null) {
+                            showIdle("الموبايل قطع الاتصال.\n" + issue);
+                            closeMtp();
+                            return;
+                        }
+                        showMtpRows(found);
+                    }
+                });
+            }
+        });
+    }
+
+    private void showMtpRows(List<MtpBrowser.Entry> found) {
+        rows.clear();
+        List<MtpBrowser.Entry> dirs = new ArrayList<>();
+        List<MtpBrowser.Entry> files = new ArrayList<>();
+        for (MtpBrowser.Entry e : found) {
+            if (e.directory) {
+                dirs.add(e);
+            } else {
+                files.add(e);
+            }
+        }
+        Comparator<MtpBrowser.Entry> byName = new Comparator<MtpBrowser.Entry>() {
+            @Override
+            public int compare(MtpBrowser.Entry a, MtpBrowser.Entry b) {
+                return a.name.compareToIgnoreCase(b.name);
+            }
+        };
+        Collections.sort(dirs, byName);
+        Collections.sort(files, byName);
+        for (MtpBrowser.Entry e : dirs) {
+            Row r = new Row();
+            r.name = e.name;
+            r.dir = true;
+            r.mtpHandle = e.handle;
+            r.mtpStorage = true;
+            r.meta = "فولدر";
+            rows.add(r);
+        }
+        for (MtpBrowser.Entry e : files) {
+            Row r = new Row();
+            r.name = e.name;
+            r.dir = false;
+            r.mtpHandle = e.handle;
+            r.meta = Fmt.size(e.size) + " • " + Fmt.kindLabel(e.name);
+            rows.add(r);
+        }
+        busyPanel.setVisibility(View.GONE);
+        listPanel.setVisibility(View.VISIBLE);
+        cursorRow = -1;
+        adapter.notifyDataSetChanged();
+        String where = mtpNames.isEmpty() ? "" : TextUtils.join(" / ", mtpNames);
+        pathView.setText(mtpName + (where.isEmpty() ? "" : "  " + where));
+        statusView.setText(rows.size() + " عنصر • MTP");
+        updateBackCallback();
+    }
+
+    private void mtpOpenFolder(Row r) {
+        if (mtpStack.size() >= 12) {
+            return;
+        }
+        mtpStack.push(r.mtpHandle);
+        mtpNames.push(r.name);
+        showMtpList();
+    }
+
+    private void mtpUp() {
+        if (mtpStack.isEmpty()) {
+            closeMtp();
+            showIdle("الموبايل أو الكاميرا اتقفلت. شيل الكابل، أو دوس «دوّر على الهارد» لو عايز تفتحها تاني.");
+            return;
+        }
+        mtpStack.pop();
+        mtpNames.pop();
+        showMtpList();
+    }
+
+    private void closeMtp() {
+        mtpMode = false;
+        mtpStack.clear();
+        mtpNames.clear();
+        if (mtp != null) {
+            mtp.close();
+            mtp = null;
+        }
+    }
+
+    /** Copy one file off the phone into the app's own folder on the phone. */
+    private void mtpCopy(final Row r) {
+        if (mtp == null || r.mtpHandle < 0) {
+            return;
+        }
+        final File dir = new File(getExternalFilesDir(null), "من الموبايل");
+        if (!dir.exists() && !dir.mkdirs()) {
+            toast("مش قادر أعمل فولدر للحفظ");
+            return;
+        }
+        final File dest = new File(dir, r.name);
+        showBusy("بننسخ " + r.name + "…");
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                String problem = null;
+                try {
+                    mtp.copyToFile(r.mtpHandle, dest);
+                } catch (IOException e) {
+                    problem = e.getMessage();
+                }
+                final String issue = problem;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) return;
+                        showMtpList();
+                        if (issue == null) {
+                            toast("اتحفظ: " + dest.getAbsolutePath());
+                        } else {
+                            toast("النسخ وقف: " + issue);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     /** What kind of USB device this is, from its descriptors alone. */
@@ -2580,6 +2837,14 @@ public final class MainActivity extends Activity {
     }
 
     private void onRow(Row r) {
+        if (r.mtpHandle >= 0) {
+            if (r.dir) {
+                mtpOpenFolder(r);
+            } else {
+                mtpCopy(r);
+            }
+            return;
+        }
         if (r.indexPath != null) {
             if (r.indexVolume != null && currentVolume != null
                     && !r.indexVolume.prefKey().equals(currentVolume.prefKey())) {
@@ -4001,6 +4266,10 @@ public final class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation")
     public void onBackPressed() {
+        if (mtpMode) {
+            mtpUp();
+            return;
+        }
         if (!handleBack()) {
             super.onBackPressed();
         }

@@ -52,6 +52,21 @@ final class Fmt {
         return com.soultechnologies.soulread.core.MediaKind.of(name);
     }
 
+    /** The kind in one Arabic word, for a row that has room for one. */
+    static String kindLabel(String name) {
+        String k = kindOf(name);
+        if (k.equals("video")) {
+            return "فيديو";
+        }
+        if (k.equals("image")) {
+            return "صورة";
+        }
+        if (k.equals("audio")) {
+            return "صوت";
+        }
+        return "ملف";
+    }
+
     static boolean isMedia(String name) {
         String kind = kindOf(name);
         return kind.equals("audio") || kind.equals("video");
