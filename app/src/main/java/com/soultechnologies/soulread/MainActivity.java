@@ -74,6 +74,7 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -178,6 +179,14 @@ public final class MainActivity extends Activity {
     private VolumeIndex.Result volumeIndex;
     private boolean indexMode;
     private String indexKind = "search";
+    /** "folder" (where he stands), "partition" (the open volume) or "drive" (every partition). */
+    private String searchScope = "folder";
+    /** "all", "video", "image" or "audio". */
+    private String searchType = "all";
+    private final java.util.Map<String, VolumeIndex.Result> volumeIndexes = new java.util.HashMap<>();
+    private LinearLayout scopeBar;
+    private String pendingJumpPath;
+    private VolumeInfo pendingJumpVolume;
 
     private static final class VolumeInfo {
         Volume volume;
@@ -210,6 +219,7 @@ public final class MainActivity extends Activity {
         FsEntry entry;
         VolumeInfo volume;
         String indexPath;
+        VolumeInfo indexVolume;
     }
 
     private WritableFs activeWriter() {
@@ -764,12 +774,65 @@ public final class MainActivity extends Activity {
             @Override
             public void afterTextChanged(Editable s) {
                 searchQuery = s.toString().trim();
+                if (!searchQuery.isEmpty()) {
+                    adoptScopeForWhereHeIs();
+                }
                 rebuildRows();
             }
         });
         searchWrap.addView(searchInput, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(48)));
         listPanel.addView(searchWrap);
+
+        // Where to search and what kind: shown once there is something to search for.
+        scopeBar = new LinearLayout(this);
+        scopeBar.setOrientation(LinearLayout.VERTICAL);
+        scopeBar.setPaddingRelative(dp(14), 0, dp(14), dp(6));
+        scopeBar.setVisibility(View.GONE);
+        LinearLayout scopeRow = new LinearLayout(this);
+        scopeRow.setOrientation(LinearLayout.HORIZONTAL);
+        String[] scopeKeys = {"folder", "partition", "drive"};
+        String[] scopeLabels = {"الفولدر", "القسم", "الهارد كله"};
+        for (int i = 0; i < scopeKeys.length; i++) {
+            final String key = scopeKeys[i];
+            Button b = smallButton(scopeLabels[i], i == 0);
+            b.setTag("scope:" + key);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    searchScope = key;
+                    markSearchChips();
+                    rebuildRows();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            lp.setMarginEnd(dp(4));
+            scopeRow.addView(b, lp);
+        }
+        scopeBar.addView(scopeRow);
+        LinearLayout typeRow = new LinearLayout(this);
+        typeRow.setOrientation(LinearLayout.HORIZONTAL);
+        typeRow.setPadding(0, dp(4), 0, 0);
+        String[] typeKeys = {"all", "video", "image", "audio"};
+        String[] typeLabels = {"الكل", "فيديو", "صور", "صوت"};
+        for (int i = 0; i < typeKeys.length; i++) {
+            final String key = typeKeys[i];
+            Button b = smallButton(typeLabels[i], i == 0);
+            b.setTag("type:" + key);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    searchType = key;
+                    markSearchChips();
+                    rebuildRows();
+                }
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            lp.setMarginEnd(dp(4));
+            typeRow.addView(b, lp);
+        }
+        scopeBar.addView(typeRow);
+        listPanel.addView(scopeBar);
 
         // Horizontal quick action chips
         HorizontalScrollView chipScroll = new HorizontalScrollView(this);
@@ -2150,7 +2213,14 @@ public final class MainActivity extends Activity {
                             exitSelectMode();
                             thumbCache.evictAll();
                             showBrowser();
-                            loadDir(null);
+                            if (pendingJumpPath != null) {
+                                String jump = pendingJumpPath;
+                                pendingJumpPath = null;
+                                pendingJumpVolume = null;
+                                openIndexResult(jump);
+                            } else {
+                                loadDir(null);
+                            }
                         }
                     });
                 } catch (final IOException e) {
@@ -2208,6 +2278,13 @@ public final class MainActivity extends Activity {
             rebuildIndexRows();
             return;
         }
+        if (!searchQuery.isEmpty() && !searchScope.equals("folder")) {
+            runScopedSearch();
+            return;
+        }
+        if (scopeBar != null) {
+            markSearchChips();
+        }
         List<FsEntry> filtered = new ArrayList<>();
         String q = searchQuery.toLowerCase(Locale.ROOT);
         for (FsEntry e : currentEntries) {
@@ -2253,7 +2330,14 @@ public final class MainActivity extends Activity {
 
     private void onRow(Row r) {
         if (r.indexPath != null) {
-            openIndexResult(r.indexPath);
+            if (r.indexVolume != null && currentVolume != null
+                    && !r.indexVolume.prefKey().equals(currentVolume.prefKey())) {
+                pendingJumpVolume = r.indexVolume;
+                pendingJumpPath = r.indexPath;
+                openVolume(r.indexVolume);
+            } else {
+                openIndexResult(r.indexPath);
+            }
             return;
         }
         if (r.volume != null) {
@@ -3784,6 +3868,178 @@ public final class MainActivity extends Activity {
         });
     }
 
+    /** Inside a folder search that folder; at a partition root, the partition; at the drive, all of it. */
+    private void adoptScopeForWhereHeIs() {
+        if (showingVolumes) {
+            searchScope = "drive";
+        } else if (dirStack.isEmpty()) {
+            searchScope = "partition";
+        } else {
+            searchScope = "folder";
+        }
+    }
+
+    /** The folder a "this folder" search stays inside; null means the whole partition. */
+    private String scopePrefixForSearch() {
+        if (!searchScope.equals("folder")) {
+            return null;
+        }
+        return currentPath();
+    }
+
+    private String currentPath() {
+        if (pathStack.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String p : pathStack) {
+            if (sb.length() > 0) {
+                sb.append('/');
+            }
+            sb.append(p);
+        }
+        return sb.toString();
+    }
+
+    private void markSearchChips() {
+        if (scopeBar == null) {
+            return;
+        }
+        boolean searching = !searchQuery.isEmpty() || indexMode;
+        scopeBar.setVisibility(searching ? View.VISIBLE : View.GONE);
+        for (int row = 0; row < scopeBar.getChildCount(); row++) {
+            View child = scopeBar.getChildAt(row);
+            if (!(child instanceof LinearLayout)) {
+                continue;
+            }
+            LinearLayout line = (LinearLayout) child;
+            for (int i = 0; i < line.getChildCount(); i++) {
+                View v = line.getChildAt(i);
+                if (!(v instanceof Button)) {
+                    continue;
+                }
+                Button b = (Button) v;
+                String tag = String.valueOf(b.getTag());
+                boolean on = tag.equals("scope:" + searchScope) || tag.equals("type:" + searchType);
+                b.setBackground(colors.chipBg(on, dp(10)));
+                b.setTextColor(on ? colors.goldText : colors.text);
+            }
+        }
+    }
+
+    private String volumeIndexKey(VolumeInfo info) {
+        return info.prefKey() + "|" + info.title() + "|" + (fs == null ? 0 : fs.totalBytes());
+    }
+
+    /** Search the open partition, or every partition, through the saved index. */
+    private void runScopedSearch() {
+        if (fs == null) {
+            return;
+        }
+        if (searchScope.equals("drive")) {
+            if (indexesReady()) {
+                indexMode = true;
+                rebuildIndexRows();
+                return;
+            }
+            buildEveryPartitionIndex();
+            return;
+        }
+        if (volumeIndex != null) {
+            indexMode = true;
+            rebuildIndexRows();
+            return;
+        }
+        // the open partition is not indexed yet: build it, then search
+        showBusy("بقرا فهرس القسم…");
+        final Fs activeFs = fs;
+        final String key = indexKey();
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                VolumeIndex.Result loaded = VolumeIndex.load(indexFile(), key);
+                if (loaded == null) {
+                    try {
+                        loaded = VolumeIndex.build(activeFs, 200000, null);
+                        VolumeIndex.save(loaded, indexFile(), key);
+                    } catch (IOException e) {
+                        loaded = null;
+                    }
+                }
+                final VolumeIndex.Result ready = loaded;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) return;
+                        showBrowser();
+                        if (ready == null) {
+                            toast("مش قادر أبني الفهرس");
+                            return;
+                        }
+                        volumeIndex = ready;
+                        if (currentVolume != null) {
+                            volumeIndexes.put(currentVolume.prefKey(), ready);
+                        }
+                        indexMode = true;
+                        rebuildIndexRows();
+                    }
+                });
+            }
+        });
+    }
+
+    private boolean indexesReady() {
+        if (volumes.isEmpty()) {
+            return volumeIndex != null;
+        }
+        for (VolumeInfo v : volumes) {
+            if (!volumeIndexes.containsKey(v.prefKey())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** One walk per partition, cached; the drive-wide search then reads them all. */
+    private void buildEveryPartitionIndex() {
+        showBusy("بقرا فهرس الهارد كله…");
+        final List<VolumeInfo> targets = new ArrayList<>(volumes);
+        final BlockDevice dev = blockDevice;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                for (VolumeInfo v : targets) {
+                    if (volumeIndexes.containsKey(v.prefKey())) {
+                        continue;
+                    }
+                    try {
+                        Fs vfs = FsDetector.open(v.volume.open(dev));
+                        VolumeIndex.Result r = VolumeIndex.build(vfs, 200000, null);
+                        volumeIndexes.put(v.prefKey(), r);
+                        String key = v.prefKey() + "|" + v.title() + "|" + vfs.totalBytes();
+                        String safe = key.replaceAll("[^A-Za-z0-9]", "_");
+                        try {
+                            VolumeIndex.save(r, new File(new File(getFilesDir(), "index"), safe + ".idx"), key);
+                        } catch (IOException ignored) {
+                            // the in-memory copy is enough for this session
+                        }
+                    } catch (IOException ignored) {
+                        // a partition that cannot be opened is skipped, not fatal
+                    }
+                }
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) return;
+                        showBrowser();
+                        indexMode = true;
+                        rebuildIndexRows();
+                    }
+                });
+            }
+        });
+    }
+
     private void rebuildIndexRows() {
         rows.clear();
         if (volumeIndex == null) {
@@ -3792,35 +4048,66 @@ public final class MainActivity extends Activity {
         }
         String q = searchQuery.toLowerCase(Locale.ROOT);
         List<VolumeIndex.Item> hits = new ArrayList<>();
-        for (VolumeIndex.Item it : volumeIndex.items) {
-            if (it.directory) {
+        List<VolumeInfo> hitVolumes = new ArrayList<>();
+        List<VolumeIndex.Result> sources = new ArrayList<>();
+        List<VolumeInfo> sourceVolumes = new ArrayList<>();
+        if (searchScope.equals("drive")) {
+            for (VolumeInfo v : volumes) {
+                VolumeIndex.Result r = volumeIndexes.get(v.prefKey());
+                if (r != null) {
+                    sources.add(r);
+                    sourceVolumes.add(v);
+                }
+            }
+        } else {
+            sources.add(volumeIndex);
+            sourceVolumes.add(currentVolume);
+        }
+        for (int si = 0; si < sources.size(); si++) {
+            VolumeIndex.Result index = sources.get(si);
+            if (index == null) {
                 continue;
             }
-            if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) {
-                continue;
+            for (VolumeIndex.Item it : index.items) {
+                if (!VolumeIndex.matches(it, q, searchType, scopePrefixForSearch())) {
+                    continue;
+                }
+                hits.add(it);
+                hitVolumes.add(sourceVolumes.get(si));
+                if (hits.size() >= 3000) {
+                    break;
+                }
             }
-            hits.add(it);
             if (hits.size() >= 3000) {
                 break;
             }
         }
-        final boolean byDate = false;
-        Collections.sort(hits, new Comparator<VolumeIndex.Item>() {
+        final List<VolumeIndex.Item> order = new ArrayList<>(hits);
+        final List<VolumeInfo> orderVolumes = new ArrayList<>(hitVolumes);
+        Integer[] idx = new Integer[order.size()];
+        for (int i = 0; i < idx.length; i++) {
+            idx[i] = i;
+        }
+        final List<VolumeIndex.Item> sortItems = order;
+        Arrays.sort(idx, new Comparator<Integer>() {
             @Override
-            public int compare(VolumeIndex.Item a, VolumeIndex.Item b) {
-                if (byDate) {
-                    return Long.compare(b.modified, a.modified);
-                }
-                return a.name.compareToIgnoreCase(b.name);
+            public int compare(Integer a, Integer b) {
+                return sortItems.get(a).name.compareToIgnoreCase(sortItems.get(b).name);
             }
         });
-        for (VolumeIndex.Item it : hits) {
+        for (int k = 0; k < idx.length; k++) {
+            VolumeIndex.Item it = order.get(idx[k]);
             Row r = new Row();
             r.name = it.name;
             r.dir = it.directory;
             r.entry = it.entry();
             r.indexPath = it.path;
-            r.meta = it.folder().isEmpty() ? "الرئيسي" : it.folder();
+            r.indexVolume = orderVolumes.get(idx[k]);
+            String where = it.folder().isEmpty() ? "الرئيسي" : it.folder();
+            if (searchScope.equals("drive") && r.indexVolume != null) {
+                where = r.indexVolume.title() + " • " + where;
+            }
+            r.meta = where;
             rows.add(r);
         }
         adapter.notifyDataSetChanged();

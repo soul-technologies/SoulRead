@@ -29,6 +29,8 @@ public final class VolumeIndex {
         public final long modified;
         public final long id;
         public final int flags;
+        /** "video", "image", "audio" or "doc", from the name. */
+        public final String kind;
 
         Item(String path, String name, boolean directory, long size, long modified, long id, int flags) {
             this.path = path;
@@ -38,6 +40,7 @@ public final class VolumeIndex {
             this.modified = modified;
             this.id = id;
             this.flags = flags;
+            this.kind = MediaKind.of(name);
         }
 
         /** The entry a reader can open, without listing its folder first. */
@@ -50,6 +53,32 @@ public final class VolumeIndex {
             int slash = path.lastIndexOf('/');
             return slash > 0 ? path.substring(0, slash) : "";
         }
+    }
+
+    /**
+     * The search filter: a substring of the name, a media kind, and the folder to stay inside.
+     *
+     * @param queryLower  lower-cased search text, or empty for everything
+     * @param kind        "all", "video", "image", "audio" (see Fmt.kindOf)
+     * @param scopePrefix a folder path to stay inside, or null/empty for the whole volume
+     */
+    public static boolean matches(Item it, String queryLower, String kind, String scopePrefix) {
+        if (it == null || it.directory) {
+            return false;
+        }
+        if (queryLower != null && !queryLower.isEmpty()
+                && !it.name.toLowerCase(java.util.Locale.ROOT).contains(queryLower)) {
+            return false;
+        }
+        if (kind != null && !kind.equals("all") && !kind.equals(it.kind)) {
+            return false;
+        }
+        if (scopePrefix != null && !scopePrefix.isEmpty()) {
+            if (!it.path.equals(scopePrefix) && !it.path.startsWith(scopePrefix + "/")) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public interface Sink {

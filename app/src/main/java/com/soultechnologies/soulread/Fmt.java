@@ -48,17 +48,8 @@ final class Fmt {
 
     /** "audio", "video", "image" or "doc": what the app can do with a file. */
     static String kindOf(String name) {
-        String mime = mimeOf(name);
-        if (mime.startsWith("audio/")) {
-            return "audio";
-        }
-        if (mime.startsWith("video/")) {
-            return "video";
-        }
-        if (mime.startsWith("image/")) {
-            return "image";
-        }
-        return "doc";
+        // one mapping, shared with the search index and the type filter
+        return com.soultechnologies.soulread.core.MediaKind.of(name);
     }
 
     static boolean isMedia(String name) {
