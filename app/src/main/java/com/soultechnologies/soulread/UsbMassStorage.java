@@ -33,6 +33,7 @@ public final class UsbMassStorage {
     private int blockSize = 512;
     private long blocks;
     private String model = "";
+    private int peripheralType;
     private int maxTransfer = 64 * 1024;
     private boolean inSense;
     private boolean writable = true;
@@ -140,6 +141,7 @@ public final class UsbMassStorage {
     private void init() throws IOException {
         byte[] inquiry = new byte[36];
         if (command(new byte[]{0x12, 0, 0, 0, 36, 0}, 36, true, inquiry, 0)) {
+            peripheralType = inquiry[0] & 0x1F;
             StringBuilder sb = new StringBuilder();
             for (int i = 8; i < 36; i++) {
                 char c = (char) (inquiry[i] & 0xFF);
@@ -202,6 +204,16 @@ public final class UsbMassStorage {
 
     public String model() {
         return model;
+    }
+
+    /** SCSI peripheral device type from INQUIRY: 0 is a disk, 5 is an optical drive. */
+    public int peripheralType() {
+        return peripheralType;
+    }
+
+    /** "disk", "flash", "cardreader" or "cd", from INQUIRY. */
+    public String diskKind() {
+        return com.soultechnologies.soulread.core.UsbKind.diskKind(peripheralType, model);
     }
 
     public synchronized void read(long lba, byte[] dst, int dstOffset, int length) throws IOException {

@@ -16,6 +16,7 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
 import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbInterface;
 import android.hardware.usb.UsbManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
@@ -61,6 +62,7 @@ import com.soultechnologies.soulread.core.FsEntry;
 import com.soultechnologies.soulread.core.FsType;
 import com.soultechnologies.soulread.core.PartitionTable;
 import com.soultechnologies.soulread.core.RandomAccess;
+import com.soultechnologies.soulread.core.UsbKind;
 import com.soultechnologies.soulread.core.Volume;
 import com.soultechnologies.soulread.core.VolumeIndex;
 import com.soultechnologies.soulread.core.WritableFs;
@@ -1874,8 +1876,10 @@ public final class MainActivity extends Activity {
 
     private void updatePath() {
         if (showingVolumes) {
-            pathView.setText("الأقسام الموجودة على الهارد");
-            statusView.setText("عدد الأقسام: " + volumes.size());
+            pathView.setText("الأقسام الموجودة على " + UsbKind.arabic(driveKind()));
+            String model = storage == null ? "" : storage.model().trim();
+            statusView.setText("عدد الأقسام: " + volumes.size()
+                    + (model.isEmpty() ? "" : " • " + model));
             updateBookmarkIcon();
             return;
         }
@@ -1889,7 +1893,8 @@ public final class MainActivity extends Activity {
             String free = currentVolume.free > 0 ? Fmt.size(currentVolume.free) + " فاضي من " : "";
             String mode = prefs.isReadOnlyLock() ? " • 🔒 قراءة فقط"
                     : (writer != null ? " • قراءة وكتابة" : " • قراءة فقط");
-            statusView.setText(FsDetector.name(currentVolume.type) + " • " + free
+            statusView.setText(UsbKind.arabic(driveKind()) + " • "
+                    + FsDetector.name(currentVolume.type) + " • " + free
                     + Fmt.size(currentVolume.total) + " • " + rows.size() + " عنصر" + mode);
         }
     }
@@ -1924,7 +1929,13 @@ public final class MainActivity extends Activity {
         }
         UsbDevice d = firstMassStorage();
         if (d == null) {
-            showIdle("مفيش هارد موصول. وصّل الكابل وشغّل OTG وجرب تاني.");
+            UsbDevice other = firstOtherDevice();
+            if (other != null) {
+                showIdle("موصول " + UsbKind.arabic(usbKindLabel(other))
+                        + "، وده مش قرص. شيله ووصّل الهارد.");
+            } else {
+                showIdle("مفيش هارد موصول. وصّل الكابل وشغّل OTG وجرب تاني.");
+            }
             return;
         }
         if (!usb.hasPermission(d)) {
@@ -1957,6 +1968,37 @@ public final class MainActivity extends Activity {
                 + " perm=" + (usb != null && usb.hasPermission(d))
                 + " name=" + (product == null ? "?" : product.replace(' ', '_'))
                 + " by=" + (manufacturer == null ? "?" : manufacturer.replace(' ', '_'));
+    }
+
+    /** What kind of USB device this is, from its descriptors alone. */
+    private String usbKindLabel(UsbDevice d) {
+        if (d == null) {
+            return "unknown";
+        }
+        List<int[]> ifaces = new ArrayList<>();
+        for (int i = 0; i < d.getInterfaceCount(); i++) {
+            UsbInterface it = d.getInterface(i);
+            ifaces.add(new int[]{it.getInterfaceClass(), it.getInterfaceSubclass(),
+                    it.getInterfaceProtocol()});
+        }
+        return UsbKind.deviceKind(d.getDeviceClass(), ifaces);
+    }
+
+    /** The medium actually behind the cable: a bridge chip can hide a flash drive or a card. */
+    private String driveKind() {
+        if (storage != null) {
+            return storage.diskKind();
+        }
+        return "storage";
+    }
+
+    /** A USB device that is not a disk, so the app can say what is plugged in. */
+    private UsbDevice firstOtherDevice() {
+        if (usb == null) return null;
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            if (!UsbMassStorage.isMassStorage(d)) return d;
+        }
+        return null;
     }
 
     private void armPermissionWatchdog(final UsbDevice d) {
