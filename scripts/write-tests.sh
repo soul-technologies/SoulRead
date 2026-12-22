@@ -184,8 +184,13 @@ run_case() { # name scheme fs size_mb label volindex
     rm -f "$WORK/view.tmp"
   fi
   # opening a file by name makes the kernel look it up by the name hash, which a
-  # listing does not: this catches a wrong hash that readdir would hide
-  for probe in "many/file-043.txt" "hello.txt" "docs/deep/notes.md" "grown.bin"; do
+  # listing does not: this catches a wrong hash that readdir would hide.
+  # grown.bin is the empty-then-filled case, which only the NTFS writer produces.
+  local probes="many/file-043.txt hello.txt docs/deep/notes.md"
+  if [ "$fs" = ntfs ]; then
+    probes="$probes grown.bin"
+  fi
+  for probe in $probes; do
     want=$(awk -F'|' -v p="$probe" '$1 == "F" && $5 == p { print $4 }' "$WORK/$name.expected")
     if [ "$mounted" -eq 1 ]; then
       if [ ! -f "$MNT/$probe" ]; then
