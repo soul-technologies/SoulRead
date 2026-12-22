@@ -60,6 +60,7 @@ import com.soultechnologies.soulread.core.Fs;
 import com.soultechnologies.soulread.core.FsDetector;
 import com.soultechnologies.soulread.core.FsEntry;
 import com.soultechnologies.soulread.core.FsType;
+import com.soultechnologies.soulread.core.HidInput;
 import com.soultechnologies.soulread.core.PartitionTable;
 import com.soultechnologies.soulread.core.RandomAccess;
 import com.soultechnologies.soulread.core.UsbKind;
@@ -188,6 +189,11 @@ public final class MainActivity extends Activity {
     private final java.util.Map<String, VolumeIndex.Result> volumeIndexes = new java.util.HashMap<>();
     private LinearLayout scopeBar;
     private String pendingJumpPath;
+    /** The row the keyboard and mouse are pointing at, -1 when nothing is. */
+    private int cursorRow = -1;
+    private final Set<Integer> hidAsked = new HashSet<>();
+    private UsbHid hidKeyboard;
+    private UsbHid hidMouse;
     private VolumeInfo pendingJumpVolume;
 
     private static final class VolumeInfo {
@@ -274,6 +280,11 @@ public final class MainActivity extends Activity {
                 }
                 usbNote("permission answer granted=" + granted + " " + usbSummary(d));
                 if (granted) {
+                    attachHid();
+                    if (d != null && !UsbMassStorage.isMassStorage(d)) {
+                        // a keyboard or a mouse: it is open now, nothing to mount
+                        return;
+                    }
                     if (d == null) {
                         d = firstMassStorage();
                     }
@@ -309,6 +320,15 @@ public final class MainActivity extends Activity {
                 }
             } else if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
                 UsbDevice d = usbDeviceFrom(intent);
+                closeHid();
+                main.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isAlive()) {
+                            attachHid();
+                        }
+                    }
+                }, 400);
                 if (pendingDevice != null && (d == null || d.getDeviceId() == pendingDevice.getDeviceId())) {
                     pendingDevice = null;
                     cancelPermissionWatchdog();
@@ -1912,6 +1932,7 @@ public final class MainActivity extends Activity {
 
     private void scanQuietly() {
         if (!hasUsbHost()) return;
+        attachHid();
         UsbDevice d = firstMassStorage();
         if (d == null) return;
         usbNote("found on open " + usbSummary(d));
@@ -1968,6 +1989,193 @@ public final class MainActivity extends Activity {
                 + " perm=" + (usb != null && usb.hasPermission(d))
                 + " name=" + (product == null ? "?" : product.replace(' ', '_'))
                 + " by=" + (manufacturer == null ? "?" : manufacturer.replace(' ', '_'));
+    }
+
+    private final UsbHid.Listener keyboardListener = new UsbHid.Listener() {
+        @Override
+        public void onKey(final int androidKey, final char typed, final boolean shift) {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isAlive()) return;
+                    handleHardwareKey(androidKey, typed);
+                }
+            });
+        }
+
+        @Override
+        public void onMouse(int dx, int dy, int wheel, boolean left) {
+            // a keyboard does not move a pointer
+        }
+    };
+
+    private final UsbHid.Listener mouseListener = new UsbHid.Listener() {
+        @Override
+        public void onKey(int androidKey, char typed, boolean shift) {
+            // a mouse has no keys
+        }
+
+        @Override
+        public void onMouse(final int dx, final int dy, final int wheel, final boolean left) {
+            main.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (!isAlive()) return;
+                    int step = -wheel * 3;
+                    if (Math.abs(dy) >= 4) {
+                        step += dy > 0 ? 1 : -1;
+                    }
+                    if (step != 0) {
+                        cursorMove(step);
+                    }
+                    if (left) {
+                        cursorOpen();
+                    }
+                }
+            });
+        }
+    };
+
+    /** A key from the keyboard on the cable: move, open, go back, or type into the search box. */
+    private void handleHardwareKey(int key, char typed) {
+        switch (key) {
+            case HidInput.KEY_DOWN:
+                cursorMove(1);
+                return;
+            case HidInput.KEY_UP:
+                cursorMove(-1);
+                return;
+            case HidInput.KEY_PAGE_DOWN:
+                cursorMove(6);
+                return;
+            case HidInput.KEY_PAGE_UP:
+                cursorMove(-6);
+                return;
+            case HidInput.KEY_MOVE_HOME:
+                cursorTo(0);
+                return;
+            case HidInput.KEY_MOVE_END:
+                cursorTo(rows.size() - 1);
+                return;
+            case HidInput.KEY_ENTER:
+            case HidInput.KEY_RIGHT:
+                cursorOpen();
+                return;
+            case HidInput.KEY_ESCAPE:
+            case HidInput.KEY_LEFT:
+                onBackPressed();
+                return;
+            case HidInput.KEY_BACKSPACE:
+                if (!searchQuery.isEmpty() && !indexMode) {
+                    String next = searchQuery.substring(0, searchQuery.length() - 1);
+                    searchInput.setText(next);
+                    searchInput.setSelection(next.length());
+                } else {
+                    onBackPressed();
+                }
+                return;
+            default:
+                break;
+        }
+        if (typed != 0 && !showingVolumes) {
+            String next = searchQuery + typed;
+            searchInput.setText(next);
+            searchInput.setSelection(next.length());
+            cursorRow = -1;
+        }
+    }
+
+    private void cursorTo(int index) {
+        if (rows.isEmpty()) {
+            cursorRow = -1;
+            adapter.notifyDataSetChanged();
+            return;
+        }
+        cursorRow = Math.max(0, Math.min(rows.size() - 1, index));
+        adapter.notifyDataSetChanged();
+        try {
+            if (prefs.isGridView()) {
+                gridView.smoothScrollToPosition(cursorRow);
+            } else {
+                listView.smoothScrollToPosition(cursorRow);
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void cursorMove(int delta) {
+        if (cursorRow < 0) {
+            cursorTo(0);
+            return;
+        }
+        cursorTo(cursorRow + delta);
+    }
+
+    private void cursorOpen() {
+        if (cursorRow < 0 || cursorRow >= rows.size()) {
+            return;
+        }
+        Row r = rows.get(cursorRow);
+        cursorRow = -1;
+        onRow(r);
+    }
+
+    /** Open any keyboard or mouse already allowed to talk to the app. */
+    private void attachHid() {
+        if (usb == null) {
+            return;
+        }
+        for (UsbDevice d : usb.getDeviceList().values()) {
+            boolean kb = UsbHid.isKeyboard(d);
+            boolean ms = !kb && UsbHid.isMouse(d);
+            if (!kb && !ms) {
+                continue;
+            }
+            if (!usb.hasPermission(d)) {
+                askForInputPermission(d);
+                continue;
+            }
+            try {
+                if (kb && hidKeyboard == null) {
+                    hidKeyboard = UsbHid.open(usb, d, keyboardListener);
+                    usbNote("keyboard attached");
+                } else if (ms && hidMouse == null) {
+                    hidMouse = UsbHid.open(usb, d, mouseListener);
+                    usbNote("mouse attached");
+                }
+            } catch (IOException e) {
+                usbNote("input device refused: " + e.getMessage());
+            }
+        }
+    }
+
+    /** A keyboard or mouse needs its own USB permission; ask once per device. */
+    private void askForInputPermission(UsbDevice d) {
+        if (d == null || hidAsked.contains(d.getDeviceId())) {
+            return;
+        }
+        hidAsked.add(d.getDeviceId());
+        try {
+            PendingIntent pi = PendingIntent.getBroadcast(this, 0,
+                    new Intent(ACTION_USB_PERMISSION).setPackage(getPackageName()),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            usbNote("asking for input permission " + usbSummary(d));
+            usb.requestPermission(d, pi);
+        } catch (RuntimeException e) {
+            usbNote("input permission request threw " + e);
+        }
+    }
+
+    private void closeHid() {
+        if (hidKeyboard != null) {
+            hidKeyboard.close();
+            hidKeyboard = null;
+        }
+        if (hidMouse != null) {
+            hidMouse.close();
+            hidMouse = null;
+        }
+        cursorRow = -1;
     }
 
     /** What kind of USB device this is, from its descriptors alone. */
@@ -2315,6 +2523,7 @@ public final class MainActivity extends Activity {
     }
 
     private void rebuildRows() {
+        cursorRow = -1;
         if (showingVolumes) return;
         if (indexMode) {
             rebuildIndexRows();
@@ -4282,7 +4491,8 @@ public final class MainActivity extends Activity {
         @Override
         public View getView(int position, View convertView, ViewGroup parent) {
             Row item = rows.get(position);
-            boolean selected = item.entry != null && selectedNames.contains(item.entry.name);
+            boolean selected = (item.entry != null && selectedNames.contains(item.entry.name))
+                    || position == cursorRow;
             String thumbKey = item.entry != null
                     ? (currentVolume == null ? "" : currentVolume.prefKey()) + "/" + item.entry.id + "/" + item.entry.name
                     : "";
