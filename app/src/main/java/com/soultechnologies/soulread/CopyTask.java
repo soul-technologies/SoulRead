@@ -12,6 +12,7 @@ import android.os.Environment;
 import android.provider.MediaStore;
 
 import com.soultechnologies.soulread.core.Fs;
+import com.soultechnologies.soulread.core.NtfsWriter;
 import com.soultechnologies.soulread.core.FsEntry;
 import com.soultechnologies.soulread.core.WritableFs;
 
@@ -178,6 +179,11 @@ final class CopyTask {
             }
             FsEntry created = null;
             boolean finished = false;
+            // creating the file and writing its bytes is one change to be able to take back
+            NtfsWriter tx = dstFs instanceof NtfsWriter ? (NtfsWriter) dstFs : null;
+            if (tx != null) {
+                tx.beginTransaction();
+            }
             try (InputStream in = srcFs.open(src)) {
                 created = dstFs.createFile(targetDir, targetName, src.size);
                 try (OutputStream out = dstFs.openWrite(created)) {
@@ -203,6 +209,13 @@ final class CopyTask {
                         dstFs.delete(targetDir, created);
                     } catch (IOException ignored) {
                         // best effort cleanup
+                    }
+                }
+                if (tx != null) {
+                    if (finished) {
+                        tx.endTransaction();
+                    } else {
+                        tx.abortTransaction();
                     }
                 }
             }

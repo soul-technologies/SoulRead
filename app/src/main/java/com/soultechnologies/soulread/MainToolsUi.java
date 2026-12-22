@@ -73,6 +73,16 @@ final class MainToolsUi {
                               String scheme, String fsType, String label,
                               Fs fs, long total, long free, boolean canWrite,
                               String writeNote, boolean safetyLock) {
+        showDriveInfo(act, colors, usbLine, scheme, fsType, label, fs, total, free,
+                canWrite, writeNote, safetyLock, null);
+    }
+
+    /** @param onRestore when not null, the dialog offers to take the last change back out */
+    static void showDriveInfo(Activity act, AppColors colors, String usbLine,
+                              String scheme, String fsType, String label,
+                              Fs fs, long total, long free, boolean canWrite,
+                              String writeNote, boolean safetyLock,
+                              final Runnable onRestore) {
         LinearLayout box = new LinearLayout(act);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
@@ -136,11 +146,19 @@ final class MainToolsUi {
         box.addView(sv, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        dialogBuilder(act, colors)
+        AlertDialog.Builder builder = dialogBuilder(act, colors)
                 .setTitle("معلومات الهارد")
                 .setView(box)
-                .setPositiveButton("تمام", null)
-                .show();
+                .setPositiveButton("تمام", null);
+        if (onRestore != null) {
+            builder.setNeutralButton("استعادة آخر تغيير", new DialogInterface.OnClickListener() {
+                @Override
+                public void onClick(DialogInterface d, int which) {
+                    onRestore.run();
+                }
+            });
+        }
+        builder.show();
     }
 
     static void showSettings(final Activity act, final AppPrefs prefs, final SettingsChanged cb) {

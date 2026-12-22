@@ -161,13 +161,13 @@ jobs:
             echo "قارئ ومدير الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32 / FAT16 / FAT12."
             echo "يدعم أندرويد 8 (API 26) حتى أندرويد 16 (API 36)."
             echo
-            echo "• قراءة NTFS و exFAT و FAT32 / FAT16 / FAT12"
+            echo "• قراءة وكتابة NTFS و exFAT و FAT32 / FAT16 / FAT12"
             echo "• كتابة، رفع، إنشاء فولدرات وملاحظات نصية، إعادة تسمية، نقل، حذف، وتهيئة آمنة (Format) على exFAT و FAT32"
             echo "• عارض PDF، قارئ ملفات نصية وكود مع بحث، فحص وفك أرشيفات ZIP، ومشغل وسائط محسّن"
             echo "• نسخ في الخلفية (Foreground Service) مع تحقق SHA-256 ووضع المزامنة واختبار السرعة واكتشاف المكررات"
             echo "• مفضلة، سجل عمليات، عرض شبكة وقائمة مع صور مصغّرة، وضع فاتح/غامق، وقفل حماية للقراءة فقط"
             echo
-            echo "ملاحظة: NTFS قراءة فقط لحماية بيانات الهارد."
+            echo "ملاحظة: الكتابة على NTFS مبنية على مواصفات الصيغة ومُختبرة على صور حقيقية؛ الهارد بيتم تعليمه dirty أثناء الكتابة وبيتنضف بعدها."
           } > /tmp/notes.md
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             gh release upload "v$VERSION" "SoulRead-$VERSION.apk" --clobber

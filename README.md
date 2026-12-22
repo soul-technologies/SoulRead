@@ -11,11 +11,61 @@ Soul Read does the reading itself:
    TEST UNIT READY, READ CAPACITY, READ(10)/READ(16).
 3. Probes the partition table: MBR, GPT, or no table at all ("superfloppy").
 4. Reads the filesystem on each partition: **NTFS**, **exFAT**, **FAT32/FAT16/FAT12**.
-5. Shows the files, and copies files or whole folders to the phone's Download/SoulRead.
+5. Shows the files, copies files or whole folders to the phone's Download/SoulRead, and
+   writes to the drive: copy in, new folder, rename, move, delete.
 
-**This version is read-only.** It never writes a byte to the drive: the only SCSI command
-it sends with a data phase is READ. Writing comes next, and it has to be tested far more
-carefully than reading before it touches anyone's disk.
+**It writes NTFS, exFAT and FAT too.** Copying files to the drive, new folders, rename,
+move and delete all work without root, on all three filesystems. The NTFS writer allocates
+clusters through `$Bitmap`, allocates MFT records through the MFT's own bitmap, grows the
+MFT (and that bitmap) in a single rewrite of record 0 when it runs out of records, keeps
+`$MFTMirr` in step, and inserts and removes directory index entries the way Windows does,
+splitting and freeing index blocks as folders grow and shrink. The volume is marked dirty
+while a write is in progress and clean when it finishes, so Windows runs `chkdsk` if a
+write is ever cut off.
+
+## Undo: the record kept on the phone
+
+Every NTFS change is one undoable operation. Before a single metadata byte reaches the
+drive, the original bytes of everything that operation can touch - the MFT records, the
+index blocks, the parts of `$Bitmap` and the MFT's bitmap, the volume record - are written
+to a file in the app's own storage and flushed. Only then are the new bytes applied, read
+back, and checked: every record has to parse and end properly, every index block has to
+walk to its end marker, and every byte has to be what was meant to be written. The volume
+is marked dirty for the whole operation and clean only after that check passes.
+
+If anything throws, or the check disagrees, the originals are written back, so the volume
+is where it was before the operation started. If the drive stops taking writes altogether
+(the cable, the power), the record on the phone is still there: the drive info screen has
+**استعادة آخر تغيير**, which replays it. Replaying is idempotent, so pressing it twice is
+safe, and it reports what it did in Arabic.
+
+What the undo record cannot do, and the app does not pretend otherwise:
+
+- It covers one change at a time. A copied file is one change (the app groups creating it
+  and writing its bytes); a folder of files is one change per file.
+- It cannot put back a region the operation was never supposed to write. A bug that wrote
+  to the wrong place would be caught only if the wrong place happened to be inside the
+  recorded ranges; the byte check and the structure check both work on those ranges.
+- File data is written into clusters that were free, so it is not part of the record. A
+  restore marks those clusters free again; the bytes may still be sitting in them, which
+  NTFS does not look at. Data larger than 16 MB streams to the drive instead of being held
+  back, so a failed copy of a large file can leave those clusters touched.
+- If the power dies while the record itself is being written to the phone, the record is
+  incomplete and is ignored - but nothing had been written to the drive yet, so the volume
+  is untouched. If it dies while the operation is being applied, the record is complete and
+  the restore action can finish the job; a PC running `chkdsk` can also repair the volume,
+  because it is left marked dirty.
+- It is not a journal in the NTFS sense and does not replay `$LogFile` transactions.
+- A record that does not fit (48 MB) is refused before anything is written.
+- A file that is created small and then grows moves its bytes out of its own record into
+  clusters when the record fills up, the way NTFS does it. A rename to a longer name is
+  refused when the record has no room left for it: real NTFS moves part of the record into
+  a second record (an attribute list), and this writer does not build those.
+
+What the NTFS writer refuses, rather than guessing: compressed, encrypted or sparse files,
+attribute lists on ordinary files, volumes whose index blocks are smaller than a cluster,
+and anything that would need a `$LogFile` transaction. Refusing is a message; a wrong write
+would be somebody's only copy of their data.
 
 ## What it reads
 

@@ -65,7 +65,11 @@ import com.soultechnologies.soulread.core.PartitionTable;
 import com.soultechnologies.soulread.core.RandomAccess;
 import com.soultechnologies.soulread.core.UsbKind;
 import com.soultechnologies.soulread.core.Volume;
+<<<<<<< HEAD
 import com.soultechnologies.soulread.core.VolumeIndex;
+=======
+import com.soultechnologies.soulread.core.NtfsWriter;
+>>>>>>> 8430697 (NTFS: write support (copy in, folders, rename, move, delete) without root, with an undo record on the phone)
 import com.soultechnologies.soulread.core.WritableFs;
 
 import java.io.ByteArrayOutputStream;
@@ -1308,7 +1312,12 @@ public final class MainActivity extends Activity {
         MainToolsUi.showDriveInfo(this, colors, device == null ? "" : usbSummary(device),
                 currentVolume.volume.scheme, FsDetector.name(currentVolume.type),
                 currentVolume.label, fs, currentVolume.total, currentVolume.free,
-                writer != null, writeNote, prefs.isReadOnlyLock());
+                writer != null, writeNote, prefs.isReadOnlyLock(), new Runnable() {
+                    @Override
+                    public void run() {
+                        askRestoreLastChange();
+                    }
+                });
     }
 
     private void askSpeedTest() {
@@ -1835,13 +1844,74 @@ public final class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- panels
 
+    /** Where the undo record of each NTFS change is kept: on the phone, not on the drive. */
+    private java.io.File journalDir() {
+        return new java.io.File(getFilesDir(), "ntfs-journal");
+    }
+
+    /**
+     * Takes the last NTFS change back out of the volume. The undo record was written to
+     * the phone before that change was applied, so this works even after a cable was
+     * pulled; pressing it twice is safe.
+     */
+    private void askRestoreLastChange() {
+        final WritableFs w = activeWriter();
+        if (!(w instanceof NtfsWriter)) {
+            toast("مفيش قسم NTFS مفتوح للكتابة دلوقتي.");
+            return;
+        }
+        final NtfsWriter ntfs = (NtfsWriter) w;
+        if (!ntfs.hasSnapshot()) {
+            toast("مفيش تغيير محفوظ أرجع منه.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("استعادة آخر تغيير")
+                .setMessage("هيرجع الهارد زي ما كان قبل آخر عملية كتابة (نسخ أو فولدر أو إعادة تسمية أو حذف)."
+                        + "\n\nالملفات اللي اتكتبت في العملية دي هتتشال، واللي اتغيرت هترجع زي ما كانت."
+                        + "\n\nسيب الهارد موصول وما تفصلوش أثناء الاستعادة.")
+                .setPositiveButton("استعادة", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        final AlertDialog progress = progressDialog("بستعيد آخر تغيير…", new boolean[]{false});
+                        io.execute(new Runnable() {
+                            @Override
+                            public void run() {
+                                String message;
+                                try {
+                                    boolean done = ntfs.restoreLastSnapshot();
+                                    ntfs.settle();
+                                    message = done ? "تمت الاستعادة." : "مفيش تغيير محفوظ.";
+                                } catch (final IOException e) {
+                                    message = "الاستعادة ما تمتش: " + e.getMessage()
+                                            + " — سجل الاستعادة لسه محفوظ، جرّب تاني.";
+                                }
+                                final String text = message;
+                                main.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        progress.dismiss();
+                                        toast(text);
+                                        if (currentVolume != null) {
+                                            openVolume(currentVolume);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
     private void showIdle(String message) {
         idlePanel.setVisibility(View.VISIBLE);
         listPanel.setVisibility(View.GONE);
         busyPanel.setVisibility(View.GONE);
         hintView.setText(message != null ? message
                 : "وصّل الهارد بكابل OTG، وشغّل USB OTG من إعدادات الموبايل لو مش شايفه.\n"
-                + "الكتابة والتهيئة وإعادة التسمية والنقل على exFAT و FAT32. NTFS قراءة فقط.");
+                + "الكتابة والنسخ وإنشاء الفولدرات وإعادة التسمية والنقل والحذف على NTFS و exFAT و FAT32.");
         diagShareBtn.setVisibility(diagnostic.length() > 0 ? View.VISIBLE : View.GONE);
         updateBackCallback();
     }
@@ -2616,7 +2686,7 @@ public final class MainActivity extends Activity {
                         info.total = v.blockCount * bd.blockSize();
                         info.free = -1;
                         try {
-                            Fs probe = FsDetector.open(v.open(bd));
+                            Fs probe = FsDetector.open(v.open(bd), journalDir());
                             info.label = probe.label();
                             if (probe.totalBytes() > 0) info.total = probe.totalBytes();
                             info.free = probe.freeBytes();
@@ -2694,7 +2764,7 @@ public final class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    final Fs f = FsDetector.open(info.volume.open(blockDevice));
+                    final Fs f = FsDetector.open(info.volume.open(blockDevice), journalDir());
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -3670,12 +3740,12 @@ public final class MainActivity extends Activity {
         final List<String> names = new ArrayList<>();
         for (VolumeInfo v : volumes) {
             if (currentVolume != null && v.volume.startLba == currentVolume.volume.startLba) continue;
-            if (v.type == FsType.NTFS || v.type == FsType.FAT12) continue;
+            if (v.type == FsType.FAT12) continue;
             targets.add(v);
             names.add(v.title() + " (" + FsDetector.name(v.type) + ")");
         }
         if (targets.isEmpty()) {
-            toast("مفيش قسم تاني قابل للكتابة على الهارد (exFAT / FAT32 / FAT16).");
+            toast("مفيش قسم تاني قابل للكتابة على الهارد.");
             return;
         }
         new AlertDialog.Builder(this)
@@ -3694,7 +3764,7 @@ public final class MainActivity extends Activity {
                             @Override
                             public void run() {
                                 try {
-                                    Fs opened = FsDetector.open(dstInfo.volume.open(blockDevice));
+                                    Fs opened = FsDetector.open(dstInfo.volume.open(blockDevice), journalDir());
                                     if (!(opened instanceof WritableFs) || !((WritableFs) opened).writable()) {
                                         throw new IOException("القسم الهدف غير قابل للكتابة");
                                     }
@@ -4533,7 +4603,7 @@ public final class MainActivity extends Activity {
                         continue;
                     }
                     try {
-                        Fs vfs = FsDetector.open(v.volume.open(dev));
+                        Fs vfs = FsDetector.open(v.volume.open(dev), journalDir());
                         VolumeIndex.Result r = VolumeIndex.build(vfs, 200000, null);
                         volumeIndexes.put(v.prefKey(), r);
                         String key = v.prefKey() + "|" + v.title() + "|" + vfs.totalBytes();

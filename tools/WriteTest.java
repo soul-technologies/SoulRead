@@ -37,7 +37,10 @@ public final class WriteTest {
             Volume v = volumes.get(0);
             BlockDevice vol = v.open(dev);
             FsType type = FsDetector.detect(vol);
-            Fs fs = FsDetector.open(vol);
+            String journal = System.getProperty("journal");
+            File journalDir = journal != null ? new File(journal)
+                    : new File(image.getAbsolutePath() + ".journal");
+            Fs fs = FsDetector.open(vol, journalDir);
             if (!(fs instanceof WritableFs)) {
                 System.err.println(FsDetector.name(type) + " is read-only here");
                 System.exit(3);
@@ -54,6 +57,9 @@ public final class WriteTest {
                 int ops = args.length > 2 ? Integer.parseInt(args[2]) : 100;
                 long seed = args.length > 3 ? Long.parseLong(args[3]) : 1L;
                 fuzz(writer, ops, seed);
+            } else if ("growth".equals(mode)) {
+                int count = args.length > 2 ? Integer.parseInt(args[2]) : 3000;
+                growth(writer, count);
             } else if ("verify".equals(mode)) {
                 walk(fs, null, "");
             } else {
@@ -68,6 +74,13 @@ public final class WriteTest {
         writeFile(fs, null, "ملف عربي طويل الاسم.txt", "محتوى عربي\n".getBytes(StandardCharsets.UTF_8), vol);
         writeFile(fs, null, "empty.txt", new byte[0], vol);
         writeFile(fs, null, "big.bin", pattern(300_000), vol);
+        // a file made empty and then filled: its first bytes sit inside its own record, and
+        // once the record fills up the bytes have to move out into clusters
+        FsEntry grown = fs.createFile(null, "grown.bin", 0);
+        try (OutputStream out = fs.openWrite(grown)) {
+            out.write(pattern(5000));
+        }
+        expectFile(fs, null, "grown.bin", pattern(5000), vol, "");
         FsEntry docs = fs.createDirectory(null, "docs");
         System.out.println("EXPECT|D|" + vol + "|docs");
         writeFile(fs, docs, "report.txt", "report body\n".getBytes(StandardCharsets.UTF_8), vol, "docs/");
@@ -91,6 +104,57 @@ public final class WriteTest {
         }
         writeFile(fs, null, "after-delete.txt", "still writable\n".getBytes(StandardCharsets.UTF_8), vol);
         System.out.println("EXPECT|DELETED|" + vol + "|empty.txt");
+        // rename changes the name in the record and the entry in the folder index;
+        // move changes both and the parent the record points at
+        byte[] body = "still writable\n".getBytes(StandardCharsets.UTF_8);
+        fs.rename(null, find(fs, null, "after-delete.txt"), "renamed-file.txt");
+        System.out.println("EXPECT|DELETED|" + vol + "|after-delete.txt");
+        expectFile(fs, null, "renamed-file.txt", body, vol, "");
+        // a folder is only deleted when it is empty, and then it goes completely
+        FsEntry temp = fs.createDirectory(null, "temp");
+        System.out.println("EXPECT|D|" + vol + "|temp");
+        writeFile(fs, temp, "inside.txt", "x".getBytes(StandardCharsets.UTF_8), vol, "temp/");
+        boolean refused = false;
+        try {
+            fs.delete(null, temp);
+        } catch (java.io.IOException e) {
+            refused = true;
+        }
+        if (!refused) {
+            throw new IllegalStateException("deleting a folder that still holds a file was allowed");
+        }
+        System.out.println("EXPECT|DELETED|" + vol + "|temp/inside.txt");
+        fs.delete(temp, find(fs, temp, "inside.txt"));
+        fs.delete(null, temp);
+        System.out.println("EXPECT|DELETED|" + vol + "|temp");
+        fs.move(null, find(fs, null, "renamed-file.txt"), docs);
+        System.out.println("EXPECT|DELETED|" + vol + "|renamed-file.txt");
+        expectFile(fs, docs, "renamed-file.txt", body, vol, "docs/");
+    }
+
+    /**
+     * One folder with many files in it: this is what grows the MFT (and its bitmap)
+     * and the folder's own index until both have to move on. The image test runs it
+     * and then asks fsck and the kernel whether the volume is still sound.
+     */
+    private static void growth(WritableFs fs, int count) throws Exception {
+        FsEntry dir = fs.createDirectory(null, "grow");
+        byte[] body = "growth\n".getBytes(StandardCharsets.UTF_8);
+        for (int i = 1; i <= count; i++) {
+            String name = String.format("g%05d.txt", i);
+            FsEntry entry = fs.createFile(dir, name, body.length);
+            try (OutputStream out = fs.openWrite(entry)) {
+                out.write(body);
+            }
+            if (i % 500 == 0) {
+                System.out.println("growth: " + i + " files");
+            }
+        }
+        List<FsEntry> listing = fs.list(dir);
+        if (listing.size() != count) {
+            throw new IllegalStateException("the folder lists " + listing.size() + " entries, not " + count);
+        }
+        System.out.println("growth done: " + count + " files in one folder");
     }
 
     private static void writeFile(WritableFs fs, FsEntry dir, String name, byte[] data, int vol, String prefix)
@@ -123,7 +187,31 @@ public final class WriteTest {
         writeFile(fs, dir, name, data, vol, "");
     }
 
+    private static FsEntry find(Fs fs, FsEntry dir, String name) throws Exception {
+        for (FsEntry e : fs.list(dir)) {
+            if (e.name.equals(name)) {
+                return e;
+            }
+        }
+        throw new IllegalStateException("no " + name + " in the listing");
+    }
+
+    /** Checks a file that is already there and prints the line the CI manifest compares. */
+    private static void expectFile(WritableFs fs, FsEntry dir, String name, byte[] data, int vol,
+                                   String prefix) throws Exception {
+        FsEntry found = find(fs, dir, name);
+        if (found.size != data.length) {
+            throw new IllegalStateException(name + ": size " + found.size + " instead of " + data.length);
+        }
+        byte[] back = readAll(fs, found);
+        if (!java.util.Arrays.equals(back, data)) {
+            throw new IllegalStateException(name + ": the bytes read back differ");
+        }
+        System.out.println("EXPECT|F|" + vol + "|" + data.length + "|" + md5(data) + "|" + prefix + name);
+    }
+
     private static void fuzz(WritableFs fs, int ops, long seed) throws Exception {
+        int refusals = 0;
         Random random = new Random(seed);
         List<String> dirs = new ArrayList<>();
         dirs.add("");
@@ -131,6 +219,7 @@ public final class WriteTest {
             String dirPath = dirs.get(random.nextInt(dirs.size()));
             FsEntry dir = resolve(fs, dirPath);
             int what = random.nextInt(10);
+            try {
             if (what < 7) {
                 String name = "f" + i + "-" + NAMES[random.nextInt(NAMES.length)];
                 int size = random.nextInt(4) == 0 ? random.nextInt(200_000) : random.nextInt(2000);
@@ -139,6 +228,17 @@ public final class WriteTest {
                 String name = "d" + i;
                 fs.createDirectory(dir, name);
                 dirs.add(dirPath.isEmpty() ? name : dirPath + "/" + name);
+            } else if (what == 9) {
+                List<FsEntry> files = new ArrayList<>();
+                for (FsEntry e : fs.list(dir)) {
+                    if (!e.directory) {
+                        files.add(e);
+                    }
+                }
+                if (!files.isEmpty()) {
+                    FsEntry victim = files.get(random.nextInt(files.size()));
+                    fs.rename(dir, victim, "r" + i + "-" + NAMES[random.nextInt(NAMES.length)]);
+                }
             } else {
                 List<FsEntry> files = new ArrayList<>();
                 for (FsEntry e : fs.list(dir)) {
@@ -150,8 +250,15 @@ public final class WriteTest {
                     fs.delete(dir, files.get(random.nextInt(files.size())));
                 }
             }
+            } catch (java.io.IOException refused) {
+                // a refusal is allowed (a full record, a name already there); anything else
+                // still stops the run, so a real fault cannot hide in here
+                refusals++;
+                System.out.println("REFUSED after " + i + " operations: " + refused.getMessage());
+            }
         }
-        System.out.println("fuzz done: " + ops + " operations, seed " + seed);
+        System.out.println("fuzz done: " + ops + " operations, seed " + seed + ", "
+                + refusals + " refused");
     }
 
     private static void writeQuiet(WritableFs fs, FsEntry dir, String name, byte[] data) throws Exception {

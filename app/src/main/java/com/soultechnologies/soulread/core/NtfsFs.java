@@ -22,9 +22,10 @@ public final class NtfsFs implements Fs {
     private final int recordSize;
     private final int indexBufferSize;
     private final long totalSectors;
-    private final RunList mftRuns;
-    private final long mftDataSize;
-    private final String label;
+    private RunList mftRuns;
+    private long mftDataSize;
+    private long mftLcn;
+    private String label;
     private final Map<Long, Record> cache = new LinkedHashMap<Long, Record>(64, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<Long, Record> eldest) {
@@ -50,7 +51,7 @@ public final class NtfsFs implements Fs {
         // NTFS boot sector: total sectors at 0x28, MFT LCN at 0x30, MFT mirror at 0x38,
         // clusters per file record at 0x40 (signed), per index buffer at 0x44 (signed).
         totalSectors = Bytes.u64(b, 40);
-        long mftLcn = Bytes.u64(b, 48);
+        mftLcn = Bytes.u64(b, 48);
         int cpr = b[64];
         int cpi = b[68];
         recordSize = cpr > 0 ? cpr * clusterSize : (1 << Math.min(16, -cpr));
@@ -58,6 +59,29 @@ public final class NtfsFs implements Fs {
         if (recordSize < 512 || recordSize > 65536 || indexBufferSize < 512 || indexBufferSize > 65536) {
             throw new IOException("bad NTFS record size");
         }
+        byte[] rec0 = new byte[recordSize];
+        RunList.readAligned(dev, mftLcn * (long) clusterSize, rec0, 0, recordSize);
+        Record r0 = new Record(0, rec0, bytesPerSector);
+        if (!r0.valid) {
+            throw new IOException("the MFT record 0 is damaged");
+        }
+        Attr data = r0.firstAttr(ATTR_DATA);
+        if (data == null || !data.nonResident || data.runs == null) {
+            throw new IOException("the MFT is not where the boot sector says it is");
+        }
+        mftRuns = data.runs;
+        mftDataSize = data.dataSize;
+        cache.put(0L, r0);
+        rootRecord = record(5);
+        label = readLabel();
+    }
+
+    /**
+     * Re-reads what a writer changed: the MFT's own runs, the root folder and the
+     * label. Called after every write, because the MFT can move and grow.
+     */
+    public void reload() throws IOException {
+        cache.clear();
         byte[] rec0 = new byte[recordSize];
         RunList.readAligned(dev, mftLcn * (long) clusterSize, rec0, 0, recordSize);
         Record r0 = new Record(0, rec0, bytesPerSector);

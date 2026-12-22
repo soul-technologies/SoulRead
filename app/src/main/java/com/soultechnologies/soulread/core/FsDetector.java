@@ -83,9 +83,25 @@ public final class FsDetector {
 
     /** Opens a filesystem for a volume, or throws with a message naming what it found. */
     public static Fs open(BlockDevice dev) throws IOException {
+        return open(dev, null);
+    }
+
+    /**
+     * @param journalDir where an NTFS writer keeps the undo record for each operation, on
+     *                   the phone. Without it, NTFS is readable but not writable.
+     */
+    public static Fs open(BlockDevice dev, java.io.File journalDir) throws IOException {
         FsType type = detect(dev);
         switch (type) {
             case NTFS:
+                if (dev.writable()) {
+                    try {
+                        return new NtfsWriter(dev, journalDir);
+                    } catch (IOException e) {
+                        // a volume this writer cannot handle is still readable
+                        return new NtfsFs(dev);
+                    }
+                }
                 return new NtfsFs(dev);
             case EXFAT:
                 return new ExFatFs(dev);

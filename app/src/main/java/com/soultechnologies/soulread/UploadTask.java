@@ -6,6 +6,7 @@ import android.net.Uri;
 import android.provider.OpenableColumns;
 
 import com.soultechnologies.soulread.core.FsEntry;
+import com.soultechnologies.soulread.core.NtfsWriter;
 import com.soultechnologies.soulread.core.WritableFs;
 
 import java.io.File;
@@ -135,6 +136,10 @@ final class UploadTask {
                 } catch (java.security.NoSuchAlgorithmException e) {
                     throw new IOException("SHA-256 is not available on this phone");
                 }
+                NtfsWriter tx = fs instanceof NtfsWriter ? (NtfsWriter) fs : null;
+                if (tx != null) {
+                    tx.beginTransaction();
+                }
                 try {
                     created = fs.createFile(dir, name, size);
                     out = fs.openWrite(created);
@@ -170,6 +175,13 @@ final class UploadTask {
                             fs.delete(dir, created);
                         } catch (IOException ignored) {
                             // best effort cleanup of cancelled upload
+                        }
+                    }
+                    if (tx != null) {
+                        if (finished) {
+                            tx.endTransaction();
+                        } else {
+                            tx.abortTransaction();
                         }
                     }
                 }
