@@ -84,13 +84,14 @@ public final class VolumeIndex {
     /** Walks the whole volume, breadth first, and stops at {@code maxItems}. */
     public static Result build(Fs fs, int maxItems, Sink sink) throws IOException {
         Result result = new Result();
-        ArrayDeque<FsEntry> dirs = new ArrayDeque<>();
-        ArrayDeque<String> paths = new ArrayDeque<>();
+        // plain lists: the root folder is represented by a null entry, which a deque refuses
+        List<FsEntry> dirs = new ArrayList<>();
+        List<String> paths = new ArrayList<>();
         dirs.add(null);
         paths.add("");
-        while (!dirs.isEmpty()) {
-            FsEntry dir = dirs.poll();
-            String base = paths.poll();
+        for (int next = 0; next < dirs.size(); next++) {
+            FsEntry dir = dirs.get(next);
+            String base = paths.get(next);
             List<FsEntry> children;
             try {
                 children = fs.list(dir);
@@ -107,8 +108,7 @@ public final class VolumeIndex {
                 if (child.directory) {
                     dirs.add(child);
                     paths.add(path);
-                }
-                if (result.items.size() >= maxItems) {
+                }                if (result.items.size() >= maxItems) {
                     result.truncated = true;
                     result.builtAt = System.currentTimeMillis();
                     return result;

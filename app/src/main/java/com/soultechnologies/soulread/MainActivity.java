@@ -62,6 +62,7 @@ import com.soultechnologies.soulread.core.FsType;
 import com.soultechnologies.soulread.core.PartitionTable;
 import com.soultechnologies.soulread.core.RandomAccess;
 import com.soultechnologies.soulread.core.Volume;
+import com.soultechnologies.soulread.core.VolumeIndex;
 import com.soultechnologies.soulread.core.WritableFs;
 
 import java.io.ByteArrayOutputStream;
@@ -124,6 +125,8 @@ public final class MainActivity extends Activity {
     private Button sortChip;
     private Button viewChip;
     private Button selectChip;
+    private Button allChip;
+    private Button mediaChip;
     private Button ejectChip;
     private TextView lockBadge;
     private LinearLayout writeBar;
@@ -173,6 +176,9 @@ public final class MainActivity extends Activity {
     private boolean showingVolumes;
     private PowerManager.WakeLock cpuLock;
     private boolean transferRunning;
+    private VolumeIndex.Result volumeIndex;
+    private boolean indexMode;
+    private String indexKind = "search";
 
     private static final class VolumeInfo {
         Volume volume;
@@ -204,6 +210,7 @@ public final class MainActivity extends Activity {
         boolean dir;
         FsEntry entry;
         VolumeInfo volume;
+        String indexPath;
     }
 
     private WritableFs activeWriter() {
@@ -823,6 +830,20 @@ public final class MainActivity extends Activity {
         addChip(chipBar, viewChip);
         addChip(chipBar, selectChip);
         addChip(chipBar, ejectChip);
+        allChip = makeChip("كل الهارد", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openIndex("search");
+            }
+        });
+        addChip(chipBar, allChip);
+        mediaChip = makeChip("الصور والفيديو", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openIndex("media");
+            }
+        });
+        addChip(chipBar, mediaChip);
         chipBar.addView(lockBadge);
         chipScroll.addView(chipBar);
         listPanel.addView(chipScroll);
@@ -2188,6 +2209,10 @@ public final class MainActivity extends Activity {
 
     private void rebuildRows() {
         if (showingVolumes) return;
+        if (indexMode) {
+            rebuildIndexRows();
+            return;
+        }
         List<FsEntry> filtered = new ArrayList<>();
         String q = searchQuery.toLowerCase(Locale.ROOT);
         for (FsEntry e : currentEntries) {
@@ -2232,6 +2257,14 @@ public final class MainActivity extends Activity {
     }
 
     private void onRow(Row r) {
+        if (r.indexPath != null) {
+            if (indexKind.equals("media") && r.entry != null && !r.entry.directory) {
+                openEntry(r.entry);
+            } else {
+                openIndexResult(r.indexPath);
+            }
+            return;
+        }
         if (r.volume != null) {
             openVolume(r.volume);
             return;
@@ -3571,6 +3604,8 @@ public final class MainActivity extends Activity {
             if (blockDevice != null) blockDevice.flush();
         } catch (IOException | RuntimeException ignored) {
         }
+        // anything written means the saved index no longer describes the drive
+        volumeIndex = null;
     }
 
     private void refreshFree() {
@@ -3612,6 +3647,12 @@ public final class MainActivity extends Activity {
             exitSelectMode();
             return true;
         }
+        if (indexMode) {
+            leaveIndexMode();
+            searchInput.setText("");
+            loadDir(dirStack.peek());
+            return true;
+        }
         if (!dirStack.isEmpty()) {
             dirStack.pop();
             pathStack.pop();
@@ -3637,6 +3678,199 @@ public final class MainActivity extends Activity {
         if (!handleBack()) {
             super.onBackPressed();
         }
+    }
+
+    // ---------------------------------------------------------------- whole-drive index
+
+    private File indexFile() {
+        String key = currentVolume == null ? "volume" : currentVolume.prefKey();
+        StringBuilder safe = new StringBuilder();
+        for (int i = 0; i < key.length() && safe.length() < 60; i++) {
+            char c = key.charAt(i);
+            safe.append(Character.isLetterOrDigit(c) ? c : '_');
+        }
+        return new File(new File(getFilesDir(), "index"), safe + ".idx");
+    }
+
+    private String indexKey() {
+        if (currentVolume == null) {
+            return "volume";
+        }
+        return currentVolume.prefKey() + "|" + currentVolume.title() + "|" + (fs == null ? 0 : fs.totalBytes());
+    }
+
+    /** Builds the index once, then keeps it; the UI reads it instantly afterwards. */
+    private void openIndex(final String kind) {
+        if (fs == null) {
+            toast("افتح الهارد الأول");
+            return;
+        }
+        indexKind = kind;
+        final String key = indexKey();
+        if (volumeIndex != null) {
+            indexMode = true;
+            if (kind.equals("media")) {
+                prefs.setGridView(true);
+                updateViewMode();
+            }
+            searchQuery = "";
+            searchInput.setText("");
+            rebuildRows();
+            return;
+        }
+        showBusy("بقرا فهرس الهارد…");
+        final Fs activeFs = fs;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                final VolumeIndex.Result loaded = VolumeIndex.load(indexFile(), key);
+                if (loaded != null) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isAlive()) return;
+                            volumeIndex = loaded;
+                            showBrowser();
+                            indexMode = true;
+                            if (kind.equals("media")) {
+                                prefs.setGridView(true);
+                                updateViewMode();
+                            }
+                            searchQuery = "";
+                            searchInput.setText("");
+                            rebuildRows();
+                            toast("الفهرس محفوظ من " + Fmt.date(loaded.builtAt)
+                                    + " • " + loaded.files() + " ملف");
+                        }
+                    });
+                    return;
+                }
+                VolumeIndex.Result built;
+                try {
+                    built = VolumeIndex.build(activeFs, 200000, new VolumeIndex.Sink() {
+                        @Override
+                        public void onProgress(final int found, final String folder) {
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (isAlive()) {
+                                        busyText.setText("بقرا الفهرس: " + found + " عنصر"
+                                                + (folder.isEmpty() ? "" : "\n" + folder));
+                                    }
+                                }
+                            });
+                        }
+
+                        @Override
+                        public boolean isCancelled() {
+                            return !isAlive();
+                        }
+                    });
+                } catch (final IOException e) {
+                    main.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (!isAlive()) return;
+                            showBrowser();
+                            showError("مش قادر أبني الفهرس", explain(e));
+                        }
+                    });
+                    return;
+                }
+                try {
+                    VolumeIndex.save(built, indexFile(), key);
+                } catch (IOException ignored) {
+                    // the index still works for this session
+                }
+                final VolumeIndex.Result ready = built;
+                main.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!isAlive()) return;
+                        volumeIndex = ready;
+                        showBrowser();
+                        indexMode = true;
+                        if (kind.equals("media")) {
+                            prefs.setGridView(true);
+                            updateViewMode();
+                        }
+                        searchQuery = "";
+                        searchInput.setText("");
+                        rebuildRows();
+                        toast("الفهرس جاهز: " + ready.files() + " ملف و" + ready.folders() + " فولدر"
+                                + (ready.truncated ? " (اتوقف عند الحد الأقصى)" : ""));
+                    }
+                });
+            }
+        });
+    }
+
+    private void rebuildIndexRows() {
+        rows.clear();
+        if (volumeIndex == null) {
+            adapter.notifyDataSetChanged();
+            return;
+        }
+        String q = searchQuery.toLowerCase(Locale.ROOT);
+        List<VolumeIndex.Item> hits = new ArrayList<>();
+        for (VolumeIndex.Item it : volumeIndex.items) {
+            if (indexKind.equals("media")) {
+                if (it.directory || !(Fmt.isImage(it.name) || Fmt.isVideo(it.name))) {
+                    continue;
+                }
+            } else if (it.directory) {
+                continue;
+            }
+            if (!q.isEmpty() && !it.name.toLowerCase(Locale.ROOT).contains(q)) {
+                continue;
+            }
+            hits.add(it);
+            if (hits.size() >= 3000) {
+                break;
+            }
+        }
+        final boolean byDate = indexKind.equals("media") && q.isEmpty();
+        Collections.sort(hits, new Comparator<VolumeIndex.Item>() {
+            @Override
+            public int compare(VolumeIndex.Item a, VolumeIndex.Item b) {
+                if (byDate) {
+                    return Long.compare(b.modified, a.modified);
+                }
+                return a.name.compareToIgnoreCase(b.name);
+            }
+        });
+        for (VolumeIndex.Item it : hits) {
+            Row r = new Row();
+            r.name = it.name;
+            r.dir = it.directory;
+            r.entry = it.entry();
+            r.indexPath = it.path;
+            r.meta = it.folder().isEmpty() ? "الرئيسي" : it.folder();
+            rows.add(r);
+        }
+        adapter.notifyDataSetChanged();
+        pathView.setText(indexKind.equals("media")
+                ? "الصور والفيديو في كل الهارد"
+                : "بحث في كل الهارد");
+        statusView.setText(rows.size() + " نتيجة"
+                + (volumeIndex.truncated ? " • الفهرس مش كامل" : ""));
+        updateBackCallback();
+    }
+
+    private void leaveIndexMode() {
+        indexMode = false;
+        searchQuery = "";
+    }
+
+    /** Jumps the browser to the folder a search result lives in. */
+    private void openIndexResult(String path) {
+        if (path == null) {
+            return;
+        }
+        leaveIndexMode();
+        searchInput.setText("");
+        int slash = path.lastIndexOf('/');
+        navigateToPath(slash > 0 ? path.substring(0, slash) : "");
     }
 
     // ---------------------------------------------------------------- thumbnails
