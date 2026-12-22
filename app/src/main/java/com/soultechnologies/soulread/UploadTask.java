@@ -35,6 +35,7 @@ final class UploadTask {
     static final class Result {
         int files;
         int skipped;
+        int verified;
         long bytes;
         List<String> written = new ArrayList<>();
     }
@@ -42,8 +43,21 @@ final class UploadTask {
     private UploadTask() {
     }
 
+    /** Total bytes of the picked files, for the size warning before a long upload. */
+    static long totalBytes(ContentResolver resolver, List<Uri> uris) {
+        long total = 0;
+        for (Uri uri : uris) {
+            long size = sizeOf(resolver, uri);
+            if (size > 0) {
+                total += size;
+            }
+        }
+        return total;
+    }
+
     static Result upload(ContentResolver resolver, WritableFs fs, FsEntry dir, List<Uri> uris,
-                         File cacheDir, int conflictPolicy, Listener listener) throws IOException {
+                         File cacheDir, int conflictPolicy, boolean verify, Listener listener)
+            throws IOException {
         Result result = new Result();
         long totalBytes = 0;
         final List<long[]> sizes = new ArrayList<>();
@@ -113,6 +127,14 @@ final class UploadTask {
                 OutputStream out = null;
                 FsEntry created = null;
                 boolean finished = false;
+                java.security.MessageDigest written = null;
+                try {
+                    if (verify) {
+                        written = java.security.MessageDigest.getInstance("SHA-256");
+                    }
+                } catch (java.security.NoSuchAlgorithmException e) {
+                    throw new IOException("SHA-256 is not available on this phone");
+                }
                 try {
                     created = fs.createFile(dir, name, size);
                     out = fs.openWrite(created);
@@ -123,6 +145,9 @@ final class UploadTask {
                             throw new IOException("cancelled");
                         }
                         out.write(buf, 0, n);
+                        if (written != null) {
+                            written.update(buf, 0, n);
+                        }
                         bytesDone += n;
                         if (listener != null) {
                             listener.onProgress(i, uris.size(), name, bytesDone, totalBytes);
@@ -148,6 +173,28 @@ final class UploadTask {
                         }
                     }
                 }
+                if (verify && created != null) {
+                    // Read the file back off the drive and compare. A silent bad write is the one
+                    // failure that only shows up when he needs the file, so it is caught here.
+                    if (listener != null) {
+                        listener.onProgress(i, uris.size(), "بتحقق من " + name, bytesDone, totalBytes);
+                    }
+                    boolean same;
+                    try {
+                        same = matches(fs, created, written);
+                    } catch (IOException e) {
+                        same = false;
+                    }
+                    if (!same) {
+                        try {
+                            fs.delete(dir, created);
+                        } catch (IOException ignored) {
+                            // the bad copy is reported either way
+                        }
+                        throw new IOException("الملف " + name + " مااتكتبش صح على الهارد (التحقق فشل)، واتشال");
+                    }
+                    result.verified++;
+                }
                 takenMap.put(name.toLowerCase(Locale.ROOT), created);
                 result.files++;
                 result.bytes += size;
@@ -162,6 +209,27 @@ final class UploadTask {
                 }
             }
         }
+    }
+
+    private static boolean matches(WritableFs fs, FsEntry file, java.security.MessageDigest expected)
+            throws IOException {
+        if (expected == null) {
+            return true;
+        }
+        java.security.MessageDigest actual;
+        try {
+            actual = java.security.MessageDigest.getInstance("SHA-256");
+        } catch (java.security.NoSuchAlgorithmException e) {
+            return false;
+        }
+        byte[] buf = new byte[64 * 1024];
+        try (InputStream in = fs.open(file)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                actual.update(buf, 0, n);
+            }
+        }
+        return java.util.Arrays.equals(expected.digest(), actual.digest());
     }
 
     private static String displayName(ContentResolver resolver, Uri uri) {

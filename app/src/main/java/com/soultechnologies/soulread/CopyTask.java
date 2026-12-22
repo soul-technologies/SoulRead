@@ -421,6 +421,74 @@ final class CopyTask {
         return null;
     }
 
+    private static long sizeOfUri(ContentResolver resolver, Uri uri) {
+        try (android.os.ParcelFileDescriptor pfd = resolver.openFileDescriptor(uri, "r")) {
+            if (pfd != null) {
+                long n = pfd.getStatSize();
+                if (n > 0) {
+                    return n;
+                }
+            }
+        } catch (Exception ignored) {
+            // fall through: an unreadable row is treated as empty
+        }
+        return -1;
+    }
+
+    /** base (2).ext, base (3).ext ... until nothing in that folder has the name. */
+    private static String uniqueName(ContentResolver resolver, String relativeDir, String name) {
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 2; i < 1000; i++) {
+            String candidate = base + " (" + i + ")" + ext;
+            if (findMediaStoreFile(resolver, relativeDir, candidate) == null) {
+                return candidate;
+            }
+        }
+        return base + " (" + System.currentTimeMillis() + ")" + ext;
+    }
+
+    /** Reads one file from a byte offset, so an interrupted copy can continue where it stopped. */
+    private static InputStream streamFrom(Fs fs, FsEntry entry, long offset) throws IOException {
+        if (offset <= 0) {
+            return fs.open(entry);
+        }
+        final com.soultechnologies.soulread.core.RandomAccess ra = fs.randomAccess(entry);
+        return new InputStream() {
+            private long pos = offset;
+
+            @Override
+            public int read() throws IOException {
+                byte[] one = new byte[1];
+                int n = read(one, 0, 1);
+                return n <= 0 ? -1 : (one[0] & 0xFF);
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                int n = ra.readAt(pos, b, off, len);
+                if (n > 0) {
+                    pos += n;
+                }
+                return n <= 0 ? -1 : n;
+            }
+
+            @Override
+            public void close() throws IOException {
+                ra.close();
+            }
+        };
+    }
+
+    private static void feed(InputStream in, MessageDigest digest) throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            digest.update(buf, 0, n);
+        }
+    }
+
     private static void writeFileUri(Context context, ContentResolver resolver, Fs fs, FsEntry entry,
                                      String relativeDir, int filesTotal, int filesDone,
                                      long bytesBefore, long bytesTotal, int conflictPolicy,
@@ -430,8 +498,11 @@ final class CopyTask {
             throws IOException {
         String safeName = safeSegment(entry.name);
         String mime = Fmt.mimeOf(safeName);
+        String resumeKey = relativeDir + "/" + safeName;
         Uri target = null;
         File diskFile = null;
+        long resumeFrom = 0;
+        boolean isMediaStore = false;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Uri existing = findMediaStoreFile(resolver, relativeDir, safeName);
@@ -443,20 +514,75 @@ final class CopyTask {
                     try {
                         resolver.delete(existing, null, null);
                     } catch (RuntimeException ignored) {
-                        // Scoped storage may forbid deleting files not owned by app; MediaStore auto-renames
+                        // Scoped storage may forbid deleting files not owned by app
+                    }
+                } else {
+                    safeName = uniqueName(resolver, relativeDir, safeName);
+                }
+            }
+            String partName = safeName + ".srpart";
+            Uri part = findMediaStoreFile(resolver, relativeDir, partName);
+            if (part != null) {
+                long onDisk = sizeOfUri(resolver, part);
+                resumeFrom = Resume.usableFrom(context, resumeKey, entry.size, entry.modifiedMillis, onDisk);
+                if (resumeFrom > 0) {
+                    target = part;
+                } else {
+                    try {
+                        resolver.delete(part, null, null);
+                    } catch (RuntimeException ignored) {
+                        // starting over anyway
                     }
                 }
             }
-            ContentValues values = new ContentValues();
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
-            values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
-            values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir);
-            values.put(MediaStore.MediaColumns.IS_PENDING, 1);
-            try {
-                target = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
-            } catch (RuntimeException e) {
-                target = null;
+            if (target == null) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, partName);
+                values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir);
+                values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                try {
+                    target = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                } catch (RuntimeException e) {
+                    target = null;
+                }
             }
+            isMediaStore = target != null;
+        } else {
+            File dir = null;
+            File publicDir = new File(Environment.getExternalStorageDirectory(), relativeDir);
+            if (publicDir.exists() || publicDir.mkdirs() || publicDir.isDirectory()) {
+                if (publicDir.canWrite()) {
+                    dir = publicDir;
+                }
+            }
+            if (dir == null) {
+                File appExt = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                File base = appExt != null ? appExt : context.getFilesDir();
+                dir = new File(base, relativeDir);
+                if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
+                    throw new IOException("could not create destination folder");
+                }
+                outFallback[0] = true;
+            }
+            File candidate = new File(dir, safeName);
+            if (candidate.exists()) {
+                if (conflictPolicy == AppPrefs.CONFLICT_SKIP) {
+                    outSkipped[0] = true;
+                    return;
+                } else if (conflictPolicy == AppPrefs.CONFLICT_RENAME) {
+                    candidate = uniqueFile(dir, safeName);
+                    safeName = candidate.getName();
+                }
+            }
+            File partFile = new File(dir, safeName + ".srpart");
+            long onDisk = partFile.isFile() ? partFile.length() : 0;
+            resumeFrom = Resume.usableFrom(context, resumeKey, entry.size, entry.modifiedMillis, onDisk);
+            if (resumeFrom <= 0) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+            }
+            diskFile = partFile;
         }
 
         MessageDigest srcDigest = null;
@@ -469,51 +595,78 @@ final class CopyTask {
         }
 
         boolean completed = false;
-        try (InputStream rawIn = fs.open(entry)) {
-            InputStream in = srcDigest != null ? new DigestInputStream(rawIn, srcDigest) : rawIn;
-            OutputStream out;
-            if (target != null) {
-                out = resolver.openOutputStream(target);
-                if (out == null) {
-                    throw new IOException("could not open the destination");
-                }
-            } else {
-                File dir = null;
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                    File publicDir = new File(Environment.getExternalStorageDirectory(), relativeDir);
-                    if (publicDir.exists() || publicDir.mkdirs() || publicDir.isDirectory()) {
-                        if (publicDir.canWrite()) {
-                            dir = publicDir;
+        boolean wasCancel = false;
+        long copied = resumeFrom;
+        try {
+            if (srcDigest != null && resumeFrom > 0) {
+                // what is already in the partial file counts towards the whole-file checksum
+                InputStream prior = null;
+                try {
+                    prior = isMediaStore ? resolver.openInputStream(target)
+                            : new java.io.FileInputStream(diskFile);
+                    if (prior != null) {
+                        feed(prior, srcDigest);
+                    }
+                } finally {
+                    if (prior != null) {
+                        try {
+                            prior.close();
+                        } catch (IOException ignored) {
                         }
                     }
                 }
-                if (dir == null) {
-                    File appExt = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                    File base = appExt != null ? appExt : context.getFilesDir();
-                    dir = new File(base, relativeDir);
-                    if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory()) {
-                        throw new IOException("could not create destination folder");
-                    }
-                    outFallback[0] = true;
+            }
+            InputStream rawIn = streamFrom(fs, entry, resumeFrom);
+            InputStream in = srcDigest != null ? new DigestInputStream(rawIn, srcDigest) : rawIn;
+            OutputStream out = null;
+            if (isMediaStore) {
+                try {
+                    out = resumeFrom > 0
+                            ? resolver.openOutputStream(target, "wa")
+                            : resolver.openOutputStream(target);
+                } catch (RuntimeException e) {
+                    out = null;
+                } catch (IOException e) {
+                    out = null;
                 }
-                File candidate = new File(dir, safeName);
-                if (candidate.exists()) {
-                    if (conflictPolicy == AppPrefs.CONFLICT_SKIP) {
-                        outSkipped[0] = true;
-                        completed = true;
-                        return;
-                    } else if (conflictPolicy == AppPrefs.CONFLICT_OVERWRITE) {
-                        diskFile = candidate;
-                    } else {
-                        diskFile = uniqueFile(dir, safeName);
+                if (out == null) {
+                    // this provider will not append: start the part again from zero
+                    try {
+                        resolver.delete(target, null, null);
+                    } catch (RuntimeException ignored) {
+                        // already gone
                     }
-                } else {
-                    diskFile = candidate;
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName + ".srpart");
+                    values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                    values.put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    target = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (target == null) {
+                        throw new IOException("could not open the destination");
+                    }
+                    in.close();
+                    resumeFrom = 0;
+                    copied = 0;
+                    rawIn = streamFrom(fs, entry, 0);
+                    srcDigest = null;
+                    if (verifyChecksum) {
+                        try {
+                            srcDigest = MessageDigest.getInstance("SHA-256");
+                        } catch (NoSuchAlgorithmException ignored) {
+                            srcDigest = null;
+                        }
+                    }
+                    in = srcDigest != null ? new DigestInputStream(rawIn, srcDigest) : rawIn;
+                    out = resolver.openOutputStream(target);
+                    if (out == null) {
+                        throw new IOException("could not open the destination");
+                    }
                 }
-                out = new FileOutputStream(diskFile);
+            } else {
+                out = new FileOutputStream(diskFile, resumeFrom > 0);
                 target = Uri.fromFile(diskFile);
             }
-            long copied = 0;
             try {
                 byte[] buf = new byte[128 * 1024];
                 int n;
@@ -534,19 +687,29 @@ final class CopyTask {
                 completed = true;
             } finally {
                 out.close();
+                in.close();
             }
+        } catch (IOException e) {
+            wasCancel = "cancelled".equals(e.getMessage());
+            throw e;
         } finally {
             if (!completed) {
-                if (target != null && "content".equals(target.getScheme())) {
-                    try {
-                        resolver.delete(target, null, null);
-                    } catch (RuntimeException ignored) {
-                        // best effort cleanup of pending MediaStore row
+                if (wasCancel) {
+                    // he stopped it on purpose: do not leave a part behind
+                    Resume.clear(context, resumeKey);
+                    if (isMediaStore && target != null) {
+                        try {
+                            resolver.delete(target, null, null);
+                        } catch (RuntimeException ignored) {
+                            // nothing to remove
+                        }
+                    } else if (diskFile != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        diskFile.delete();
                     }
-                }
-                if (diskFile != null) {
-                    //noinspection ResultOfMethodCallIgnored
-                    diskFile.delete();
+                } else if (copied > 0 && copied < entry.size) {
+                    // keep what landed so the next attempt continues from here
+                    Resume.record(context, resumeKey, entry.size, entry.modifiedMillis, copied);
                 }
             }
         }
@@ -555,13 +718,34 @@ final class CopyTask {
             return;
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && target != null && "content".equals(target.getScheme())) {
+        // the part is complete: give it its real name and let the rest of the phone see it
+        if (isMediaStore) {
             ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.DISPLAY_NAME, safeName);
             done.put(MediaStore.MediaColumns.IS_PENDING, 0);
-            resolver.update(target, done, null, null);
-        } else if (diskFile != null && !outFallback[0]) {
-            MediaScannerConnection.scanFile(context, new String[]{diskFile.getAbsolutePath()},
-                    new String[]{mime}, null);
+            try {
+                resolver.update(target, done, null, null);
+            } catch (RuntimeException ignored) {
+                // the file is on disk either way; the name is cosmetic
+            }
+            Resume.clear(context, resumeKey);
+        } else if (diskFile != null) {
+            File finalFile = new File(diskFile.getParentFile(), safeName);
+            if (diskFile.getName().endsWith(".srpart")) {
+                if (finalFile.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    finalFile.delete();
+                }
+                if (!diskFile.renameTo(finalFile)) {
+                    throw new IOException("could not give the copied file its name");
+                }
+                diskFile = finalFile;
+            }
+            Resume.clear(context, resumeKey);
+            if (!outFallback[0]) {
+                MediaScannerConnection.scanFile(context, new String[]{diskFile.getAbsolutePath()},
+                        new String[]{mime}, null);
+            }
         }
 
         if (srcDigest != null && target != null) {

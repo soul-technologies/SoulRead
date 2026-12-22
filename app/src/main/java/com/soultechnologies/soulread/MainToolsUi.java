@@ -146,7 +146,7 @@ final class MainToolsUi {
     static void showSettings(final Activity act, final AppPrefs prefs, final SettingsChanged cb) {
         final String[] items = {
                 "وضع التعارض عند النسخ/الرفع: " + AppPrefs.conflictLabel(prefs.getConflictPolicy()),
-                "التحقق من السلامة (SHA-256) بعد النسخ: " + (prefs.isVerifyChecksum() ? "مفعّل" : "موقف"),
+                "التحقق SHA-256 بعد النسخ والرفع: " + (prefs.isVerifyChecksum() ? "مفعّل" : "موقف"),
                 "قفل الحماية (قراءة فقط): " + (prefs.isReadOnlyLock() ? "مفعّل 🔒" : "موقف"),
                 "المظهر: " + (prefs.isLightTheme() ? "فاتح" : "غامق"),
                 "طريقة العرض: " + (prefs.isGridView() ? "شبكة (صور)" : "قائمة")

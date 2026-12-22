@@ -89,7 +89,7 @@ final class AppPrefs {
     }
 
     boolean isVerifyChecksum() {
-        return sp.getBoolean(KEY_VERIFY_CHECKSUM, false);
+        return sp.getBoolean(KEY_VERIFY_CHECKSUM, true);
     }
 
     void setVerifyChecksum(boolean verify) {

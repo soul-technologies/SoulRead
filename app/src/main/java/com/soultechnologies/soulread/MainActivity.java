@@ -23,6 +23,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -33,6 +34,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
 import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
@@ -169,6 +171,7 @@ public final class MainActivity extends Activity {
     private final ArrayDeque<FsEntry> dirStack = new ArrayDeque<>();
     private final ArrayDeque<String> pathStack = new ArrayDeque<>();
     private boolean showingVolumes;
+    private PowerManager.WakeLock cpuLock;
     private boolean transferRunning;
 
     private static final class VolumeInfo {
@@ -302,6 +305,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // The screen stays on for as long as the app is in front: every screen, every mode,
+        // not only while a transfer runs. The flag lives on this window, so it also covers the
+        // dialogs drawn above it, and it is dropped by the system when the app is not visible.
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = new AppPrefs(this);
         colors = AppColors.of(prefs.isLightTheme());
         usb = (UsbManager) getSystemService(Context.USB_SERVICE);
@@ -418,12 +425,52 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        acquireCpuLock();
         if (pendingDevice != null && device == null && usb != null && usb.hasPermission(pendingDevice)) {
             UsbDevice d = pendingDevice;
             pendingDevice = null;
             cancelPermissionWatchdog();
             usbNote("onResume: permission granted");
             connect(d);
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        releaseCpuLock();
+        super.onPause();
+    }
+
+    /**
+     * A partial wake lock, held only while the app is resumed. With the screen flag above this
+     * means the phone does not sleep in the middle of anything he started, and it costs nothing
+     * once he leaves the app.
+     */
+    private void acquireCpuLock() {
+        try {
+            if (cpuLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm == null) {
+                    return;
+                }
+                cpuLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "soulread:foreground");
+                cpuLock.setReferenceCounted(false);
+            }
+            if (!cpuLock.isHeld()) {
+                cpuLock.acquire();
+            }
+        } catch (RuntimeException ignored) {
+            // a missing wake lock must never stop the app from opening
+        }
+    }
+
+    private void releaseCpuLock() {
+        try {
+            if (cpuLock != null && cpuLock.isHeld()) {
+                cpuLock.release();
+            }
+        } catch (RuntimeException ignored) {
+            // already released
         }
     }
 
@@ -467,7 +514,14 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        releaseCpuLock();
         cancelPermissionWatchdog();
+        boolean transferInFlight = transferRunning;
+        if (transferInFlight) {
+            // Leave the drive and the worker alone: the copy keeps going behind the
+            // notification, and it releases the drive itself when it finishes.
+            TransferHost.detach();
+        }
         stopPlayer();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallbackRegistered && backCallback != null) {
             try {
@@ -485,9 +539,11 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException ignored) {
         }
         if (thumbIo != null) thumbIo.shutdownNow();
-        if (io != null) io.shutdownNow();
-        if (thumbCache != null) thumbCache.evictAll();
-        closeDrive();
+        if (!transferInFlight) {
+            if (io != null) io.shutdownNow();
+            if (thumbCache != null) thumbCache.evictAll();
+            closeDrive();
+        }
         super.onDestroy();
     }
 
@@ -2021,6 +2077,13 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void releaseIfDetached() {
+        if (TransferHost.end()) {
+            // the screen was gone while this ran: nobody else will let the drive go
+            closeDriveOnWorker();
+        }
+    }
+
     private void closeDriveOnWorker() {
         if (storage != null) {
             try {
@@ -2722,6 +2785,45 @@ public final class MainActivity extends Activity {
         for (FsEntry e : entries) {
             if (!e.directory && e.size > 0) estBytes += e.size;
         }
+        final List<FsEntry> copyEntries = entries;
+        confirmLongTransfer(estBytes, "للموبايل", new Runnable() {
+            @Override
+            public void run() {
+                startCopyChecked(copyEntries);
+            }
+        });
+    }
+
+    /**
+     * A copy of several gigabytes takes minutes on a spinning drive behind a USB 2.0 bridge, and
+     * he should know that before it starts rather than after. Under a gigabyte it stays quiet.
+     */
+    private void confirmLongTransfer(long estBytes, String where, final Runnable go) {
+        long minutes = estBytes / (25L * 1024 * 1024) / 60L;
+        if (estBytes < 1024L * 1024 * 1024) {
+            go.run();
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("النقل ده كبير")
+                .setMessage("الحجم " + Fmt.size(estBytes) + " " + where
+                        + "، والمتوقع حوالي " + (minutes < 1 ? "دقيقة" : minutes + " دقيقة")
+                        + " على USB.\n\nالشاشة هتفضل مفتوحة لحد ما يخلص. لو فصلت الكابل أو قفلت التطبيق، النقل بيقف.")
+                .setPositiveButton("كمّل", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        go.run();
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
+    }
+
+    private void startCopyChecked(final List<FsEntry> entries) {
+        long estBytes = 0;
+        for (FsEntry e : entries) {
+            if (!e.directory && e.size > 0) estBytes += e.size;
+        }
         long phoneFree = DriveTools.phoneFreeBytes(this);
         if (phoneFree > 0 && estBytes > 0 && estBytes > phoneFree) {
             toast("المساحة الفاضية في الموبايل مش كفاية (" + Fmt.size(phoneFree) + " فاضي)");
@@ -2811,6 +2913,7 @@ public final class MainActivity extends Activity {
         final boolean verify = prefs.isVerifyChecksum();
 
         transferRunning = true;
+        TransferHost.begin();
         TransferService.start(appContext, "نسخ للموبايل", "جاري تحضير الملفات…");
         io.execute(new Runnable() {
             @Override
@@ -2847,7 +2950,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false;
+                            transferRunning = false; releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             String msg = "تم نسخ " + result.files + " ملف (" + Fmt.size(result.bytes) + ")"
@@ -2862,7 +2965,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false;
+                            transferRunning = false; releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
@@ -2885,6 +2988,7 @@ public final class MainActivity extends Activity {
                 final Fs activeFs = fs;
                 final String volName = volumeName();
                 transferRunning = true;
+        TransferHost.begin();
                 TransferService.start(appContext, "فك ضغط ZIP", zipEntry.name);
                 io.execute(new Runnable() {
                     @Override
@@ -2911,7 +3015,7 @@ public final class MainActivity extends Activity {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    transferRunning = false;
+                                    transferRunning = false; releaseIfDetached();
                                     TransferService.stop(appContext);
                                     dismissSafely(dlg);
                                     String msg = "تم فك " + r.files + " ملف (" + Fmt.size(r.bytes) + ") إلى " + r.where;
@@ -2923,7 +3027,7 @@ public final class MainActivity extends Activity {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    transferRunning = false;
+                                    transferRunning = false; releaseIfDetached();
                                     TransferService.stop(appContext);
                                     dismissSafely(dlg);
                                     boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
@@ -2961,6 +3065,7 @@ public final class MainActivity extends Activity {
                         final Fs srcFs = fs;
                         final int conflict = prefs.getConflictPolicy();
                         transferRunning = true;
+        TransferHost.begin();
                         io.execute(new Runnable() {
                             @Override
                             public void run() {
@@ -2995,7 +3100,7 @@ public final class MainActivity extends Activity {
                                     main.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            transferRunning = false;
+                                            transferRunning = false; releaseIfDetached();
                                             dismissSafely(dlg);
                                             prefs.addLog("نسخ بين أقسام", msg, true);
                                             if (isAlive()) toast(msg);
@@ -3005,7 +3110,7 @@ public final class MainActivity extends Activity {
                                     main.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            transferRunning = false;
+                                            transferRunning = false; releaseIfDetached();
                                             dismissSafely(dlg);
                                             if (isAlive()) toast("فشل النسخ: " + explain(e));
                                         }
@@ -3342,6 +3447,16 @@ public final class MainActivity extends Activity {
     }
 
     private void startUpload(final ArrayList<Uri> uris) {
+        final long estBytes = UploadTask.totalBytes(getContentResolver(), uris);
+        confirmLongTransfer(estBytes, "للهارد", new Runnable() {
+            @Override
+            public void run() {
+                runUpload(uris);
+            }
+        });
+    }
+
+    private void runUpload(final ArrayList<Uri> uris) {
         final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         bar.setMax(1000);
         final TextView label = new TextView(this);
@@ -3373,6 +3488,7 @@ public final class MainActivity extends Activity {
         final WritableFs w = activeWriter();
         final int conflict = prefs.getConflictPolicy();
         transferRunning = true;
+        TransferHost.begin();
         TransferService.start(appContext, "رفع للهارد", "جاري الرفع…");
         io.execute(new Runnable() {
             @Override
@@ -3380,7 +3496,8 @@ public final class MainActivity extends Activity {
                 try {
                     final long[] lastNotif = {0};
                     final UploadTask.Result result = UploadTask.upload(getContentResolver(), w,
-                            dirStack.peek(), uris, getCacheDir(), conflict, new UploadTask.Listener() {
+                            dirStack.peek(), uris, getCacheDir(), conflict, prefs.isVerifyChecksum(),
+                            new UploadTask.Listener() {
                                 @Override
                                 public void onProgress(int done, int total, String name,
                                                        long bytesDone, long bytesTotal) {
@@ -3413,11 +3530,12 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false;
+                            transferRunning = false; releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             String msg = "اترفع " + result.files + " ملف (" + Fmt.size(result.bytes) + ")"
-                                    + (result.skipped > 0 ? " • تم تخطي " + result.skipped : "");
+                                    + (result.skipped > 0 ? " • تم تخطي " + result.skipped : "")
+                                    + (result.verified > 0 ? " • تم التحقق SHA-256 ✓" : "");
                             prefs.addLog("رفع للهارد", msg, true);
                             if (isAlive()) {
                                 showBrowser();
@@ -3431,7 +3549,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false;
+                            transferRunning = false; releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
