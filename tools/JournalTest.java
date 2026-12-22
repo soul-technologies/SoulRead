@@ -88,11 +88,11 @@ public final class JournalTest {
         if (find(nw, "second.txt") == null) {
             throw new IllegalStateException("the file was not created");
         }
-        Files.write(java.nio.file.Paths.get("/tmp/wt/pre.bin"), Files.readAllBytes(image.toPath()));
+        Files.write(new File(journalDir, "pre.bin").toPath(), Files.readAllBytes(image.toPath()));
         if (!nw.restoreLastSnapshot()) {
             throw new IllegalStateException("restore said there was nothing to restore");
         }
-        Files.write(java.nio.file.Paths.get("/tmp/wt/post.bin"), Files.readAllBytes(image.toPath()));
+        Files.write(new File(journalDir, "post.bin").toPath(), Files.readAllBytes(image.toPath()));
         nw.settle();
         if (find(nw, "second.txt") != null) {
             throw new IllegalStateException("the file is still there after a restore");
@@ -118,8 +118,12 @@ public final class JournalTest {
             return;
         }
         try {
-            Files.write(java.nio.file.Paths.get("/tmp/wt/before.bin"), before);
-            Files.write(java.nio.file.Paths.get("/tmp/wt/after.bin"), after);
+            File dir = new File(System.getProperty("java.io.tmpdir", "/tmp"), "soulread-journal");
+            if (!dir.isDirectory()) {
+                dir.mkdirs();
+            }
+            Files.write(new File(dir, "before.bin").toPath(), before);
+            Files.write(new File(dir, "after.bin").toPath(), after);
         } catch (IOException ignored) {
         }
         throw new IllegalStateException(what + " changed the drive");
