@@ -179,6 +179,8 @@ public final class MainActivity extends Activity {
     private VolumeIndex.Result volumeIndex;
     private boolean indexMode;
     private String indexKind = "search";
+    private String mediaFilter = "all";
+    private LinearLayout mediaFilterBar;
 
     private static final class VolumeInfo {
         Volume volume;
@@ -844,6 +846,30 @@ public final class MainActivity extends Activity {
             }
         });
         addChip(chipBar, mediaChip);
+
+        mediaFilterBar = new LinearLayout(this);
+        mediaFilterBar.setOrientation(LinearLayout.HORIZONTAL);
+        mediaFilterBar.setPaddingRelative(dp(14), 0, dp(14), dp(6));
+        mediaFilterBar.setVisibility(View.GONE);
+        String[] filterKeys = {"all", "image", "video", "audio"};
+        String[] filterLabels = {"الكل", "صور", "فيديو", "صوت"};
+        for (int i = 0; i < filterKeys.length; i++) {
+            final String key = filterKeys[i];
+            Button b = smallButton(filterLabels[i], i == 0);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    mediaFilter = key;
+                    markMediaFilters();
+                    // the index is already in memory: this only re-filters the rows
+                    rebuildRows();
+                }
+            });
+            b.setTag(key);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(40), 1f);
+            lp.setMarginEnd(dp(4));
+            mediaFilterBar.addView(b, lp);
+        }
         chipBar.addView(lockBadge);
         chipScroll.addView(chipBar);
         listPanel.addView(chipScroll);
@@ -992,6 +1018,7 @@ public final class MainActivity extends Activity {
         listHost.addView(gridView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        listPanel.addView(mediaFilterBar);
         listPanel.addView(listHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -2241,6 +2268,9 @@ public final class MainActivity extends Activity {
                 }
             }
         });
+        if (mediaFilterBar != null) {
+            mediaFilterBar.setVisibility(View.GONE);
+        }
         rows.clear();
         for (FsEntry e : filtered) {
             Row r = new Row();
@@ -3805,6 +3835,36 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private boolean mediaMatches(String name) {
+        String kind = Fmt.kindOf(name);
+        if (mediaFilter.equals("image")) {
+            return kind.equals("image");
+        }
+        if (mediaFilter.equals("video")) {
+            return kind.equals("video");
+        }
+        if (mediaFilter.equals("audio")) {
+            return kind.equals("audio");
+        }
+        return kind.equals("image") || kind.equals("video") || kind.equals("audio");
+    }
+
+    private void markMediaFilters() {
+        if (mediaFilterBar == null) {
+            return;
+        }
+        for (int i = 0; i < mediaFilterBar.getChildCount(); i++) {
+            View v = mediaFilterBar.getChildAt(i);
+            if (!(v instanceof Button)) {
+                continue;
+            }
+            Button b = (Button) v;
+            boolean on = mediaFilter.equals(String.valueOf(b.getTag()));
+            b.setBackground(colors.chipBg(on, dp(10)));
+            b.setTextColor(on ? colors.goldText : colors.text);
+        }
+    }
+
     private void rebuildIndexRows() {
         rows.clear();
         if (volumeIndex == null) {
@@ -3815,7 +3875,7 @@ public final class MainActivity extends Activity {
         List<VolumeIndex.Item> hits = new ArrayList<>();
         for (VolumeIndex.Item it : volumeIndex.items) {
             if (indexKind.equals("media")) {
-                if (it.directory || !(Fmt.isImage(it.name) || Fmt.isVideo(it.name))) {
+                if (it.directory || !mediaMatches(it.name)) {
                     continue;
                 }
             } else if (it.directory) {
@@ -3850,8 +3910,12 @@ public final class MainActivity extends Activity {
         }
         adapter.notifyDataSetChanged();
         pathView.setText(indexKind.equals("media")
-                ? "الصور والفيديو في كل الهارد"
+                ? "الوسائط في كل الهارد"
                 : "بحث في كل الهارد");
+        if (mediaFilterBar != null) {
+            mediaFilterBar.setVisibility(indexKind.equals("media") ? View.VISIBLE : View.GONE);
+            markMediaFilters();
+        }
         statusView.setText(rows.size() + " نتيجة"
                 + (volumeIndex.truncated ? " • الفهرس مش كامل" : ""));
         updateBackCallback();
@@ -3883,7 +3947,8 @@ public final class MainActivity extends Activity {
             return;
         }
         final boolean video = Fmt.isVideo(entry.name);
-        if (!video && (!Fmt.isImage(entry.name) || entry.size > 16L * 1024 * 1024)) {
+        final boolean audio = Fmt.kindOf(entry.name).equals("audio");
+        if (!video && !audio && (!Fmt.isImage(entry.name) || entry.size > 16L * 1024 * 1024)) {
             return;
         }
         Bitmap cached = thumbCache.get(key);
@@ -3904,6 +3969,9 @@ public final class MainActivity extends Activity {
                     if (video) {
                         // a frame straight off the drive, through the same reader the player uses
                         bmp = VideoThumbs.frame(activeFs, entry, THUMB_PX);
+                    } else if (audio) {
+                        // the cover art in the file's own tags, or nothing and the note stays
+                        bmp = AudioCover.cover(activeFs, entry, THUMB_PX);
                     } else {
                         BitmapFactory.Options bounds = new BitmapFactory.Options();
                         bounds.inJustDecodeBounds = true;
@@ -4041,15 +4109,17 @@ public final class MainActivity extends Activity {
                 h.meta.setTextColor(colors.muted);
                 h.icon.setTag(thumbKey);
                 int res = item.volume != null ? R.drawable.ic_drive
-                        : item.dir ? R.drawable.ic_folder : R.drawable.ic_file;
+                        : item.dir ? R.drawable.ic_folder
+                        : (Fmt.kindOf(item.name).equals("audio") ? R.drawable.ic_audio : R.drawable.ic_file);
                 h.icon.setImageResource(res);
                 h.name.setText(item.name);
                 h.meta.setText(item.meta);
                 h.check.setVisibility(selectMode && item.entry != null ? View.VISIBLE : View.GONE);
                 h.check.setChecked(selected);
                 boolean video = item.entry != null && Fmt.isVideo(item.entry.name);
+                boolean audio = item.entry != null && Fmt.kindOf(item.entry.name).equals("audio");
                 h.play.setVisibility(video ? View.VISIBLE : View.GONE);
-                if (item.entry != null && (Fmt.isImage(item.entry.name) || video)) {
+                if (item.entry != null && (Fmt.isImage(item.entry.name) || video || audio)) {
                     loadThumb(item.entry, h.icon, thumbKey);
                 }
                 return card;
@@ -4110,15 +4180,17 @@ public final class MainActivity extends Activity {
             holder.meta.setTextColor(colors.muted);
             holder.icon.setTag(thumbKey);
             int res = item.volume != null ? R.drawable.ic_drive
-                    : item.dir ? R.drawable.ic_folder : R.drawable.ic_file;
+                    : item.dir ? R.drawable.ic_folder
+                    : (Fmt.kindOf(item.name).equals("audio") ? R.drawable.ic_audio : R.drawable.ic_file);
             holder.icon.setImageResource(res);
             holder.name.setText(item.name);
             holder.meta.setText(item.meta);
             holder.check.setVisibility(selectMode && item.entry != null ? View.VISIBLE : View.GONE);
             holder.check.setChecked(selected);
             boolean video = item.entry != null && Fmt.isVideo(item.entry.name);
+            boolean audio = item.entry != null && Fmt.kindOf(item.entry.name).equals("audio");
             holder.play.setVisibility(video ? View.VISIBLE : View.GONE);
-            if (item.entry != null && (Fmt.isImage(item.entry.name) || video)) {
+            if (item.entry != null && (Fmt.isImage(item.entry.name) || video || audio)) {
                 loadThumb(item.entry, holder.icon, thumbKey);
             }
             return row;
