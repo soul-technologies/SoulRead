@@ -81,7 +81,7 @@ final class NtfsBitmap {
         loadWindow(b);
         int in = b - (int) windowStart;
         if (in < 0 || in >= windowBytes) {
-            throw new IOException("bitmap bit " + bit + " is outside the stored bitmap");
+            throw new IOException("بت الخريطة " + bit + " بره الخريطة المحفوظة");
         }
         if (value) {
             window[in] |= (byte) (1 << (bit & 7));
@@ -110,7 +110,7 @@ final class NtfsBitmap {
             bits = oldBytes * 8;
             return;
         }
-        throw new IOException("this bitmap cannot grow here");
+        throw new IOException("الخريطة دي مش بتكبر في الحالة دي");
     }
 
     /** Finds {@code count} free bits in a row at or after {@code fromBit}; -1 when none. */
@@ -261,13 +261,13 @@ final class NtfsBitmap {
             int inCluster = (int) (pos % clusterSize);
             long[] run = runFor(runs, vcn);
             if (run == null) {
-                throw new IOException("write past the end of a bitmap stream");
+                throw new IOException("محاولة كتابة بعد آخر خريطة العناقيد");
             }
             long runClustersLeft = run[2] - (vcn - run[0]);
             long runBytesLeft = runClustersLeft * clusterSize - inCluster;
             int n = (int) Math.min(length - done, runBytesLeft);
             if (run[1] < 0) {
-                throw new IOException("cannot write to a sparse bitmap");
+                throw new IOException("مش ممكن أكتب في خريطة متباعدة (sparse)");
             }
             long startByte = (run[1] + (vcn - run[0])) * (long) clusterSize + inCluster;
             writeAligned(startByte, src, done, n);

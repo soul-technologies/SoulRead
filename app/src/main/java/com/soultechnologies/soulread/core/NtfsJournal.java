@@ -98,7 +98,7 @@ final class NtfsJournal {
             total += r.original.length;
         }
         if (total > MAX_BYTES) {
-            throw new IOException("the change is too large to keep an undo record of");
+            throw new IOException("التغيير أكبر من إنه يتعمل له سجل تراجع");
         }
         byte[] count = new byte[4];
         NtfsRecord.put32(count, 0, regions.size());
@@ -127,7 +127,7 @@ final class NtfsJournal {
         NtfsRecord.put32(header, 32, whole.getValue());
         File dir = file().getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
-            throw new IOException("there is nowhere on the phone to keep the undo record");
+            throw new IOException("مفيش مكان على الموبايل أحفظ فيه سجل التراجع");
         }
         File temp = new File(dir, file().getName() + ".tmp");
         FileOutputStream out = new FileOutputStream(temp);
@@ -140,10 +140,10 @@ final class NtfsJournal {
             out.close();
         }
         if (file().exists() && !file().delete()) {
-            throw new IOException("the old undo record could not be replaced");
+            throw new IOException("مش قادر أستبدل سجل التراجع القديم");
         }
         if (!temp.renameTo(file())) {
-            throw new IOException("the undo record could not be put in place");
+            throw new IOException("مش قادر أثبّت سجل التراجع");
         }
     }
 
@@ -155,20 +155,20 @@ final class NtfsJournal {
         }
         long length = Bytes.u64(header, 24);
         if (length <= 0 || length > MAX_BYTES + 64) {
-            throw new IOException("the undo record is not one this app wrote");
+            throw new IOException("سجل التراجع ده مش مكتوب بالتطبيق ده");
         }
         byte[] payload = new byte[(int) length];
         FileInputStream in = new FileInputStream(file());
         try {
             long skipped = in.skip(HEADER);
             if (skipped != HEADER) {
-                throw new IOException("the undo record is damaged");
+                throw new IOException("سجل التراجع تالف");
             }
             int read = 0;
             while (read < payload.length) {
                 int n = in.read(payload, read, payload.length - read);
                 if (n < 0) {
-                    throw new IOException("the undo record is damaged");
+                    throw new IOException("سجل التراجع تالف");
                 }
                 read += n;
             }
@@ -178,21 +178,21 @@ final class NtfsJournal {
         CRC32 whole = new CRC32();
         whole.update(payload, 0, payload.length);
         if (whole.getValue() != Bytes.u32(header, 32)) {
-            throw new IOException("the undo record does not match its checksum");
+            throw new IOException("سجل التراجع مش مطابق للـ checksum بتاعه");
         }
         int count = (int) Bytes.u32(payload, 0);
         List<Region> regions = new ArrayList<Region>();
         int p = 4;
         for (int i = 0; i < count; i++) {
             if (p + 16 > payload.length) {
-                throw new IOException("the undo record is damaged");
+                throw new IOException("سجل التراجع تالف");
             }
             long offset = Bytes.u64(payload, p);
             int len = (int) Bytes.u32(payload, p + 8);
             long crc = Bytes.u32(payload, p + 12);
             p += 16;
             if (len < 0 || p + len > payload.length) {
-                throw new IOException("the undo record is damaged");
+                throw new IOException("سجل التراجع تالف");
             }
             byte[] original = new byte[len];
             System.arraycopy(payload, p, original, 0, len);
@@ -200,7 +200,7 @@ final class NtfsJournal {
             CRC32 c = new CRC32();
             c.update(original, 0, len);
             if (c.getValue() != crc) {
-                throw new IOException("the undo record is damaged");
+                throw new IOException("سجل التراجع تالف");
             }
             regions.add(new Region(offset, original));
         }
@@ -294,7 +294,7 @@ final class NtfsJournal {
             merge(pending, offset, copy);
             pendingBytes += length;
             if (pendingBytes > MAX_BYTES) {
-                throw new IOException("this change is too large to keep an undo record of");
+                throw new IOException("التغيير ده أكبر من إنه يتعمل له سجل تراجع");
             }
         }
 
@@ -377,7 +377,7 @@ final class NtfsJournal {
                     dev.write(offset / bs, data, 0, data.length);
                 } else {
                     // never happens for metadata, but a wrong write here must not be silent
-                    throw new IOException("an unaligned metadata write is not something this writer does");
+                    throw new IOException("الكاتب ده مش بيكتب بيانات نظام بغير محاذاة");
                 }
             }
             dev.flush();
@@ -389,7 +389,7 @@ final class NtfsJournal {
                 byte[] back = new byte[e.getValue().length];
                 RunList.readAligned(dev, e.getKey(), back, 0, back.length);
                 if (!java.util.Arrays.equals(back, e.getValue())) {
-                    throw new IOException("the drive did not keep what was written to it");
+                    throw new IOException("الهارد محفظش اللي اتكتب عليه");
                 }
             }
         }

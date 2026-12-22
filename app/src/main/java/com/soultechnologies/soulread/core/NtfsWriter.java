@@ -72,13 +72,13 @@ public final class NtfsWriter implements WritableFs {
         byte[] b = new byte[Math.max(512, dev.blockSize())];
         dev.read(0, b, 0, b.length);
         if (!Bytes.matches(b, 3, "NTFS    ")) {
-            throw new IOException("not an NTFS volume");
+            throw new IOException("القرص ده مش NTFS");
         }
         bytesPerSector = Bytes.u16(b, 11);
         int spc = Bytes.u8(b, 13);
         if (bytesPerSector < 512 || Integer.bitCount(bytesPerSector) != 1 || spc == 0
                 || Integer.bitCount(spc) != 1) {
-            throw new IOException("bad NTFS geometry");
+            throw new IOException("بيانات تقسيمة NTFS على القرص مش سليمة");
         }
         clusterSize = bytesPerSector * spc;
         volumeSerial = Bytes.u64(b, 72);
@@ -91,10 +91,10 @@ public final class NtfsWriter implements WritableFs {
         indexBlockSize = cpi > 0 ? cpi * clusterSize : (1 << Math.min(16, -cpi));
         clusterCount = totalSectors / spc;
         if (recordSize < 512 || recordSize > 65536 || recordSize % bytesPerSector != 0) {
-            throw new IOException("this volume's MFT record size is not one this writer handles");
+            throw new IOException("حجم سجل MFT على القرص ده مش من الأحجام اللي الكاتب ده بيتعامل معاها");
         }
         if (indexBlockSize < clusterSize || indexBlockSize % clusterSize != 0) {
-            refuse("this drive uses index blocks smaller than a cluster");
+            refuse("القرص ده بيستخدم بلوكات فهرس أصغر من العنقود، والكاتب ده مش بيعمل كده");
             clustersPerBlock = 0;
         } else {
             clustersPerBlock = indexBlockSize / clusterSize;
@@ -103,20 +103,20 @@ public final class NtfsWriter implements WritableFs {
         RunList.readAligned(dev, mftLcn * (long) clusterSize, rec0, 0, recordSize);
         mft = NtfsRecord.parse(rec0, 0, recordSize, bytesPerSector);
         if (mft == null || mft.attr(NtfsRecord.ATTR_DATA) == null) {
-            throw new IOException("the MFT cannot be read, so nothing can be written safely");
+            throw new IOException("مش قادر أقرا جدول الملفات (MFT)، ومفيش كتابة آمنة من غيره");
         }
         if (mft.attr(NtfsRecord.ATTR_ATTRIBUTE_LIST) != null) {
             // its own data lives in more than one record: reading only record 0 would
             // see a part of the MFT and writing would follow that part
-            refuse("this drive's MFT is spread over several records, which this writer does not follow");
+            refuse("جدول الملفات (MFT) على القرص ده متوزع على أكتر من سجل، والكاتب ده مش بيمشي وراه");
         }
         NtfsRecord bitmapRec = readRecord(6);
         if (bitmapRec == null) {
-            throw new IOException("the volume's cluster bitmap is missing");
+            throw new IOException("خريطة العناقيد على القرص مش موجودة");
         }
         NtfsRecord.Attr bitmapAttr = bitmapRec.attr(NtfsRecord.ATTR_DATA);
         if (bitmapAttr == null) {
-            throw new IOException("the volume's cluster bitmap is empty");
+            throw new IOException("خريطة العناقيد على القرص فاضية");
         }
         clusterBitmap = new NtfsBitmap(dev, clusterSize, bitmapAttr);
         loadUpcase();
@@ -320,7 +320,7 @@ public final class NtfsWriter implements WritableFs {
             int inCluster = (int) (pos % clusterSize);
             long[] run = runFor(a.runs, vcn);
             if (run == null) {
-                throw new IOException("read past the end of a file");
+                throw new IOException("محاولة قراءة بعد آخر الملف");
             }
             long left = (run[2] - (vcn - run[0])) * (long) clusterSize - inCluster;
             int n = (int) Math.min(length - done, left);
@@ -350,7 +350,7 @@ public final class NtfsWriter implements WritableFs {
         if (!a.nonResident) {
             byte[] v = a.residentValue();
             if (offset + length > v.length) {
-                throw new IOException("write past the end of a small file");
+                throw new IOException("محاولة كتابة بعد آخر ملف صغير");
             }
             System.arraycopy(src, srcOffset, v, (int) offset, length);
             a.setResidentValue(v);
@@ -363,7 +363,7 @@ public final class NtfsWriter implements WritableFs {
             int inCluster = (int) (pos % clusterSize);
             long[] run = runFor(a.runs, vcn);
             if (run == null) {
-                throw new IOException("write past the end of a file");
+                throw new IOException("محاولة كتابة بعد آخر الملف");
             }
             long left = (run[2] - (vcn - run[0])) * (long) clusterSize - inCluster;
             int n = (int) Math.min(length - done, left);
@@ -422,14 +422,14 @@ public final class NtfsWriter implements WritableFs {
 
     long allocClusterRun(long count) throws IOException {
         if (count <= 0) {
-            throw new IOException("asked to allocate no clusters");
+            throw new IOException("مطلوب حجز مساحة من غير عناقيد");
         }
         long bit = clusterBitmap.findFreeRun(count, allocHint);
         if (bit < 0) {
             bit = clusterBitmap.findFreeRun(count, 0);
         }
         if (bit < 0) {
-            throw new IOException("the drive is full");
+            throw new IOException("الهارد مليان");
         }
         clusterBitmap.setRun(bit, count, true);
         allocHint = bit + count;
@@ -536,7 +536,7 @@ public final class NtfsWriter implements WritableFs {
     private NtfsBitmap mftBitmap() throws IOException {
         NtfsRecord.Attr a = mftBitmapAttr();
         if (a == null) {
-            throw new IOException("the MFT has no record bitmap, so no new file can be created");
+            throw new IOException("جدول الملفات ملوش خريطة سجلات، فمش ممكن أعمل ملف جديد");
         }
         return new NtfsBitmap(dev, clusterSize, a);
     }
@@ -554,7 +554,7 @@ public final class NtfsWriter implements WritableFs {
             bm.flush();
             return bit;
         }
-        throw new IOException("the MFT has no free record and would not grow");
+        throw new IOException("مفيش سجل فاضي في جدول الملفات ومش عارف أكبّره");
     }
 
     /**
@@ -566,7 +566,7 @@ public final class NtfsWriter implements WritableFs {
     private void growMft() throws IOException {
         NtfsRecord.Attr data = mft.attr(NtfsRecord.ATTR_DATA);
         if (data == null || mftBitmapAttr() == null) {
-            throw new IOException("the MFT is not shaped the way this writer needs");
+            throw new IOException("شكل جدول الملفات على القرص مش من الشكل اللي الكاتب ده بيشتغل عليه");
         }
         long allocRecords = data.allocSize / recordSize;
         long dataRecords = data.dataSize / recordSize;
@@ -581,7 +581,7 @@ public final class NtfsWriter implements WritableFs {
             allocateFor(data, add);
             long after = mftClusters();
             if (after <= before) {
-                throw new IOException("the MFT could not be grown");
+                throw new IOException("مش قادر أكبّر جدول الملفات");
             }
             data.dataSize = after * (long) clusterSize;
             data.initSize = data.dataSize;
@@ -876,7 +876,7 @@ public final class NtfsWriter implements WritableFs {
             byte[] now = session.read(r.offset, size);
             if (size == recordSize) {
                 if (NtfsRecord.parse(now.clone(), 0, recordSize, bytesPerSector) == null) {
-                    throw new IOException("a file record written a moment ago does not read back");
+                    throw new IOException("سجل ملف اتكتب لسه ومش راجع زي ما اتكتب");
                 }
             } else {
                 checkIndexBlock(now.clone());
@@ -888,21 +888,21 @@ public final class NtfsWriter implements WritableFs {
         int usaOffset = Bytes.u16(raw, 4);
         int usaCount = Bytes.u16(raw, 6);
         if (!NtfsFs.applyFixup(raw, bytesPerSector, usaOffset, usaCount)) {
-            throw new IOException("a folder index block written a moment ago is damaged");
+            throw new IOException("بلوك في فهرس الفولدر اتكتب لسه وطلع تالف");
         }
         long entriesOffset = Bytes.u32(raw, 24);
         long indexLength = Bytes.u32(raw, 28);
         int pos = 24 + (int) entriesOffset;
         int end = 24 + (int) indexLength;
         if (end > raw.length || pos < 0) {
-            throw new IOException("a folder index block written a moment ago is damaged");
+            throw new IOException("بلوك في فهرس الفولدر اتكتب لسه وطلع تالف");
         }
         boolean sawEnd = false;
         while (pos + 16 <= end) {
             int len = Bytes.u16(raw, pos + 8);
             int flags = Bytes.u16(raw, pos + 12);
             if (len < 16 || pos + len > end) {
-                throw new IOException("a folder index block written a moment ago is damaged");
+                throw new IOException("بلوك في فهرس الفولدر اتكتب لسه وطلع تالف");
             }
             if ((flags & 0x02) != 0) {
                 sawEnd = true;
@@ -911,7 +911,7 @@ public final class NtfsWriter implements WritableFs {
             pos += len;
         }
         if (!sawEnd) {
-            throw new IOException("a folder index block written a moment ago has no end marker");
+            throw new IOException("بلوك في فهرس الفولدر اتكتب لسه وملوش علامة نهاية");
         }
     }
 
@@ -935,7 +935,7 @@ public final class NtfsWriter implements WritableFs {
             byte[] back = new byte[r.original.length];
             RunList.readAligned(raw, r.offset, back, 0, back.length);
             if (!java.util.Arrays.equals(back, r.original)) {
-                throw new IOException("the drive did not take the restore; the undo record is still here");
+                throw new IOException("الهارد مرجعش التغيير؛ سجل التراجع لسه موجود");
             }
         }
         journal.write(regions, 2); // rolled back
@@ -963,26 +963,26 @@ public final class NtfsWriter implements WritableFs {
             throw new IOException(refusal);
         }
         if (!dev.writable()) {
-            throw new IOException("this drive is connected read-only");
+            throw new IOException("الهارد موصول للقراءة فقط");
         }
     }
 
     private static void checkName(String name) throws IOException {
         if (name == null || name.isEmpty()) {
-            throw new IOException("a file needs a name");
+            throw new IOException("الملف لازم يكون ليه اسم");
         }
         if (name.length() > 255) {
-            throw new IOException("that name is longer than NTFS allows");
+            throw new IOException("الاسم أطول من المسموح في NTFS");
         }
         for (int i = 0; i < name.length(); i++) {
             char c = name.charAt(i);
             if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
                     || c == '<' || c == '>' || c == '|' || c < 0x20) {
-                throw new IOException("a file name cannot contain " + c);
+                throw new IOException("اسم الملف مينفعش يحتوي على " + c);
             }
         }
         if (name.equals(".") || name.equals("..")) {
-            throw new IOException("that name is not allowed");
+            throw new IOException("الاسم ده مش مسموح");
         }
     }
 
@@ -1032,7 +1032,7 @@ public final class NtfsWriter implements WritableFs {
             writeRecord(r);
             NtfsRecord dirRec = readRecord(dirNumber);
             if (dirRec == null) {
-                throw new IOException("the folder this file goes in cannot be read");
+                throw new IOException("مش قادر أقرا الفولدر اللي الملف رايح له");
             }
             NtfsIndex index = new NtfsIndex(this, dirRec);
             index.insert(fn.residentValue(), mref(number, r.sequence));
@@ -1076,7 +1076,7 @@ public final class NtfsWriter implements WritableFs {
             writeRecord(r);
             NtfsRecord dirRec = readRecord(dirNumber);
             if (dirRec == null) {
-                throw new IOException("the folder this folder goes in cannot be read");
+                throw new IOException("مش قادر أقرا الفولدر الأب");
             }
             NtfsIndex index = new NtfsIndex(this, dirRec);
             index.insert(fn.residentValue(), mref(number, r.sequence));
@@ -1143,11 +1143,11 @@ public final class NtfsWriter implements WritableFs {
         checkWritable();
         final NtfsRecord r = readRecord(file.id);
         if (r == null) {
-            throw new IOException("that file cannot be written");
+            throw new IOException("مش قادر أكتب الملف ده");
         }
         final NtfsRecord.Attr data = r.attr(NtfsRecord.ATTR_DATA);
         if (data == null) {
-            throw new IOException("that file has no data stream");
+            throw new IOException("الملف ده ملوش بيانات");
         }
         beginOp();
         return new OutputStream() {
@@ -1165,7 +1165,7 @@ public final class NtfsWriter implements WritableFs {
             @Override
             public void write(byte[] b, int off, int len) throws IOException {
                 if (closed) {
-                    throw new IOException("this file is already closed");
+                    throw new IOException("الملف ده مقفول خلاص");
                 }
                 try {
                     while (len > 0) {
@@ -1318,28 +1318,28 @@ public final class NtfsWriter implements WritableFs {
         checkWritable();
         long dirNumber = dir == null ? 5 : dir.id;
         if (entry.id < MIN_RECORD) {
-            throw new IOException("that is one of the drive's own files and cannot be deleted here");
+            throw new IOException("ده من ملفات الهارد نفسه ومينفعش يتمسح من هنا");
         }
         NtfsRecord r = readRecord(entry.id);
         if (r == null) {
-            throw new IOException("that file is already gone");
+            throw new IOException("الملف ده مش موجود خلاص");
         }
         if (r.attr(NtfsRecord.ATTR_ATTRIBUTE_LIST) != null) {
             // its attributes live in extension records too: deleting the base record
             // would leave those behind, so this one is left alone
-            throw new IOException("this file is spread over more than one record, so it is not deleted here");
+            throw new IOException("الملف ده متوزع على أكتر من سجل، فمش بيتمسح من هنا");
         }
         if (r.isDirectory()) {
             NtfsIndex inside = new NtfsIndex(this, r);
             if (inside.count() > 0) {
-                throw new IOException("that folder still has files in it");
+                throw new IOException("الفولدر ده لسه فيه ملفات");
             }
         }
         long time = nowFiletime();
         beginOp();
         NtfsRecord dirRec = readRecord(dirNumber);
         if (dirRec == null) {
-            throw new IOException("the folder this file is in cannot be read");
+            throw new IOException("مش قادر أقرا الفولدر اللي فيه الملف");
         }
         NtfsIndex index = new NtfsIndex(this, dirRec);
         index.remove(keyForName(dirNumber, sequenceOf(dirNumber), entry.name));
@@ -1388,25 +1388,25 @@ public final class NtfsWriter implements WritableFs {
         long dirNumber = dir == null ? 5 : dir.id;
         NtfsRecord r = readRecord(entry.id);
         if (r == null) {
-            throw new IOException("that file cannot be read");
+            throw new IOException("مش قادر أقرا الملف ده");
         }
         NtfsRecord.Attr fn = r.attr(NtfsRecord.ATTR_FILE_NAME);
         if (fn == null || fn.nonResident) {
-            throw new IOException("that file's name record is not one this writer handles");
+            throw new IOException("سجل اسم الملف ده مش من النوع اللي الكاتب ده بيتعامل معاه");
         }
         byte[] oldKey = fn.residentValue();
         byte[] newKey = renamed(oldKey, newName);
         if (newKey.length > oldKey.length && newKey.length - oldKey.length > r.freeBytes() - 8) {
             // growing the name would need room the record does not have, and moving the
             // attribute out needs an attribute list this writer does not build
-            throw new IOException("this file's record has no room for a longer name; "
+            throw new IOException("سجل الملف ده مبقى فيه مكان لاسم أطول؛ "
                     + "rename it to a shorter one");
         }
         long time = nowFiletime();
         beginOp();
         NtfsRecord dirRec = readRecord(dirNumber);
         if (dirRec == null) {
-            throw new IOException("the folder this file is in cannot be read");
+            throw new IOException("مش قادر أقرا الفولدر اللي فيه الملف");
         }
         NtfsIndex index = new NtfsIndex(this, dirRec);
         if (!newName.equals(entry.name)) {
@@ -1447,11 +1447,11 @@ public final class NtfsWriter implements WritableFs {
         }
         NtfsRecord r = readRecord(entry.id);
         if (r == null) {
-            throw new IOException("that file cannot be read");
+            throw new IOException("مش قادر أقرا الملف ده");
         }
         NtfsRecord.Attr fn = r.attr(NtfsRecord.ATTR_FILE_NAME);
         if (fn == null || fn.nonResident) {
-            throw new IOException("that file's name record is not one this writer handles");
+            throw new IOException("سجل اسم الملف ده مش من النوع اللي الكاتب ده بيتعامل معاه");
         }
         byte[] oldKey = fn.residentValue();
         byte[] newKey = oldKey.clone();
@@ -1461,7 +1461,7 @@ public final class NtfsWriter implements WritableFs {
         NtfsRecord from = readRecord(fromNumber);
         NtfsRecord to = readRecord(toNumber);
         if (from == null || to == null) {
-            throw new IOException("one of the folders cannot be read");
+            throw new IOException("فيه فولدر مش قادر أقراه");
         }
         NtfsIndex toIndex = new NtfsIndex(this, to);
         toIndex.insert(newKey, mref(r.number, r.sequence));
@@ -1494,7 +1494,7 @@ public final class NtfsWriter implements WritableFs {
             return refusal;
         }
         if (!dev.writable()) {
-            return "this drive is connected read-only";
+            return "الهارد موصول للقراءة فقط";
         }
         if (journal == null) {
             return "the phone has nowhere to keep the undo record, so nothing is written";

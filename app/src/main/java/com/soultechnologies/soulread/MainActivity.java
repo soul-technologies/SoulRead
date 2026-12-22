@@ -65,11 +65,8 @@ import com.soultechnologies.soulread.core.PartitionTable;
 import com.soultechnologies.soulread.core.RandomAccess;
 import com.soultechnologies.soulread.core.UsbKind;
 import com.soultechnologies.soulread.core.Volume;
-<<<<<<< HEAD
-import com.soultechnologies.soulread.core.VolumeIndex;
-=======
 import com.soultechnologies.soulread.core.NtfsWriter;
->>>>>>> 8430697 (NTFS: write support (copy in, folders, rename, move, delete) without root, with an undo record on the phone)
+import com.soultechnologies.soulread.core.VolumeIndex;
 import com.soultechnologies.soulread.core.WritableFs;
 
 import java.io.ByteArrayOutputStream;
