@@ -29,7 +29,7 @@ public final class RunList {
             if (lenSize == 0 || lenSize > 8 || offSize > 8 || p + lenSize + offSize > end) {
                 break;
             }
-            long runLength = Bytes.leUnsigned(b, p, lenSize);
+            long runLength = Bytes.leSigned(b, p, lenSize);
             p += lenSize;
             long runOffset = offSize == 0 ? 0 : Bytes.leSigned(b, p, offSize);
             p += offSize;

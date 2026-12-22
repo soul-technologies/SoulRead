@@ -20,6 +20,7 @@ javac -encoding UTF-8 -d "$CORE" -cp "$CORE" --release 11 "$ROOT/tools/SelfTest.
 
 mkfs_for() { # $1 fs, $2 label, $3 image
   case "$1" in
+    ntfs) mkntfs -F -Q -L "$2" "$3" >/dev/null 2>&1 ;;
     exfat) mkfs.exfat -n "$2" "$3" >/dev/null 2>&1 ;;
     fat32) mkfs.vfat -F 32 -n "$2" "$3" >/dev/null 2>&1 ;;
     fat16) mkfs.vfat -F 16 -n "$2" "$3" >/dev/null 2>&1 ;;
@@ -29,6 +30,7 @@ mkfs_for() { # $1 fs, $2 label, $3 image
 
 fsck_for() { # $1 fs, $2 image, $3 log
   case "$1" in
+    ntfs) ntfsfix -n "$2" > "$3" 2>&1 ;;
     exfat) fsck.exfat -n "$2" > "$3" 2>&1 ;;
     *) dosfsck -n -v "$2" > "$3" 2>&1 ;;
   esac
@@ -83,9 +85,13 @@ run_case() { # name scheme fs size_mb label volindex
   fi
 
   local opts="loop"
+  local mtype=""
   if [ "$offset_mb" -gt 0 ]; then opts="loop,offset=1048576"; fi
   case "$fs" in
     fat32|fat16|exfat) opts="$opts,iocharset=utf8" ;;
+    # ntfs-3g is a second, independent implementation of the format: if it mounts the
+    # image and sees the same tree, the writer built what the format actually says
+    ntfs) mtype="-t ntfs-3g" ;;
   esac
 
   echo "== $name: writing a tree with the app's writer"
@@ -108,7 +114,7 @@ run_case() { # name scheme fs size_mb label volindex
   check_fsck "$name" "$WORK/$name.fsck"
 
   echo "== $name: what the kernel sees"
-  mount -o "$opts" "$img" "$MNT"
+  mount $mtype -o "$opts" "$img" "$MNT"
   manifest "$MNT" "$vol" "$WORK/$name.actual"
   # opening a file by name makes the kernel look it up by the name hash, which a
   # listing does not: this catches a wrong hash that readdir would hide
@@ -146,7 +152,7 @@ run_case() { # name scheme fs size_mb label volindex
   fsck_image "$fs" "$img" "$offset_mb" "$WORK/$name.fsck2"
   check_fsck "$name after fuzz" "$WORK/$name.fsck2"
 
-  mount -o "$opts" "$img" "$MNT"
+  mount $mtype -o "$opts" "$img" "$MNT"
   local count
   count=$(find "$MNT" -mindepth 1 | wc -l)
   umount "$MNT"
@@ -164,5 +170,35 @@ echo "== FAT16 whole disk"
 run_case fat16-write none fat16 64 WRITEFAT16 0
 echo "== exFAT on an MBR disk"
 run_case exfat-write mbr exfat 300 WRITEEXFAT 1
+echo "== NTFS on an MBR disk"
+run_case ntfs-write mbr ntfs 300 WRITENTFS 1
+
+# Growing the MFT is the step that has to be right: it rewrites record 0 and the MFT's
+# own bitmap, and a mistake there makes the whole volume unreadable. 3000 files in one
+# folder crosses that boundary and also grows the folder's index into a tree.
+echo "== NTFS growth: 3000 files in one folder"
+GROW=$WORK/ntfs-growth.img
+truncate -s 400M "$GROW"
+mkfs_for ntfs WRITEGROW "$GROW"
+java -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -cp "$CORE" WriteTest growth "$GROW" 3000 \
+  > "$WORK/ntfs-growth.log" 2>&1 || { echo "FAILED ntfs growth: the writer threw"; tail -20 "$WORK/ntfs-growth.log"; exit 1; }
+fsck_image ntfs "$GROW" 0 "$WORK/ntfs-growth.fsck"
+check_fsck "ntfs growth" "$WORK/ntfs-growth.fsck"
+mount -t ntfs-3g -o loop "$GROW" "$MNT"
+grow_count=$(find "$MNT/grow" -maxdepth 1 -type f | wc -l)
+grow_bytes=$(cat "$MNT/grow/g03000.txt" 2>/dev/null)
+umount "$MNT"
+if [ "$grow_count" -ne 3000 ]; then
+  echo "FAILED ntfs growth: the kernel sees $grow_count files, not 3000"
+  exit 1
+fi
+if [ "$grow_bytes" != "growth" ]; then
+  echo "FAILED ntfs growth: g03000.txt reads back as '$grow_bytes'"
+  exit 1
+fi
+echo "OK ntfs growth (3000 files in one folder, fsck clean, the kernel reads them)"
+rm -f "$GROW"
+echo "== NTFS whole disk"
+run_case ntfs-write-whole none ntfs 128 WRITENTFS2 0
 echo
 echo "all write tests passed"

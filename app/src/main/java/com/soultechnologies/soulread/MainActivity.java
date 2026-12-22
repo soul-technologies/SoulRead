@@ -1744,7 +1744,7 @@ public final class MainActivity extends Activity {
         busyPanel.setVisibility(View.GONE);
         hintView.setText(message != null ? message
                 : "وصّل الهارد بكابل OTG، وشغّل USB OTG من إعدادات الموبايل لو مش شايفه.\n"
-                + "الكتابة والتهيئة وإعادة التسمية والنقل على exFAT و FAT32. NTFS قراءة فقط.");
+                + "الكتابة والنسخ وإنشاء الفولدرات وإعادة التسمية والنقل والحذف على NTFS و exFAT و FAT32.");
         diagShareBtn.setVisibility(diagnostic.length() > 0 ? View.VISIBLE : View.GONE);
         updateBackCallback();
     }
@@ -3070,12 +3070,12 @@ public final class MainActivity extends Activity {
         final List<String> names = new ArrayList<>();
         for (VolumeInfo v : volumes) {
             if (currentVolume != null && v.volume.startLba == currentVolume.volume.startLba) continue;
-            if (v.type == FsType.NTFS || v.type == FsType.FAT12) continue;
+            if (v.type == FsType.FAT12) continue;
             targets.add(v);
             names.add(v.title() + " (" + FsDetector.name(v.type) + ")");
         }
         if (targets.isEmpty()) {
-            toast("مفيش قسم تاني قابل للكتابة على الهارد (exFAT / FAT32 / FAT16).");
+            toast("مفيش قسم تاني قابل للكتابة على الهارد.");
             return;
         }
         new AlertDialog.Builder(this)

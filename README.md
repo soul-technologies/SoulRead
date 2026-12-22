@@ -11,11 +11,22 @@ Soul Read does the reading itself:
    TEST UNIT READY, READ CAPACITY, READ(10)/READ(16).
 3. Probes the partition table: MBR, GPT, or no table at all ("superfloppy").
 4. Reads the filesystem on each partition: **NTFS**, **exFAT**, **FAT32/FAT16/FAT12**.
-5. Shows the files, and copies files or whole folders to the phone's Download/SoulRead.
+5. Shows the files, copies files or whole folders to the phone's Download/SoulRead, and
+   writes to the drive: copy in, new folder, rename, move, delete.
 
-**This version is read-only.** It never writes a byte to the drive: the only SCSI command
-it sends with a data phase is READ. Writing comes next, and it has to be tested far more
-carefully than reading before it touches anyone's disk.
+**It writes NTFS, exFAT and FAT too.** Copying files to the drive, new folders, rename,
+move and delete all work without root, on all three filesystems. The NTFS writer allocates
+clusters through `$Bitmap`, allocates MFT records through the MFT's own bitmap, grows the
+MFT (and that bitmap) in a single rewrite of record 0 when it runs out of records, keeps
+`$MFTMirr` in step, and inserts and removes directory index entries the way Windows does,
+splitting and freeing index blocks as folders grow and shrink. The volume is marked dirty
+while a write is in progress and clean when it finishes, so Windows runs `chkdsk` if a
+write is ever cut off.
+
+What the NTFS writer refuses, rather than guessing: compressed, encrypted or sparse files,
+attribute lists on ordinary files, volumes whose index blocks are smaller than a cluster,
+and anything that would need a `$LogFile` transaction. Refusing is a message; a wrong write
+would be somebody's only copy of their data.
 
 ## What it reads
 

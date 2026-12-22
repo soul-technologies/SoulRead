@@ -86,6 +86,14 @@ public final class FsDetector {
         FsType type = detect(dev);
         switch (type) {
             case NTFS:
+                if (dev.writable()) {
+                    try {
+                        return new NtfsWriter(dev);
+                    } catch (IOException e) {
+                        // a volume this writer cannot handle is still readable
+                        return new NtfsFs(dev);
+                    }
+                }
                 return new NtfsFs(dev);
             case EXFAT:
                 return new ExFatFs(dev);
