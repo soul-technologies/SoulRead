@@ -35,15 +35,15 @@ final class NtfsIndex {
         this.dir = dir;
         NtfsRecord.Attr ir = dir.attr(NtfsRecord.ATTR_INDEX_ROOT, NtfsWriter.INDEX_NAME);
         if (ir == null || ir.nonResident) {
-            throw new IOException("this folder has no index this writer understands");
+            throw new IOException("الفولدر ده ملوش فهرس من النوع اللي الكاتب ده بيفهمه");
         }
         byte[] v = ir.residentValue();
         if (v.length < 32) {
-            throw new IOException("the folder index is damaged");
+            throw new IOException("فهرس الفولدر تالف");
         }
         long indexBlockSize = Bytes.u32(v, 8);
         if (indexBlockSize != w.indexBlockSize()) {
-            throw new IOException("the folder index uses a block size this writer does not expect");
+            throw new IOException("فهرس الفولدر بيستخدم حجم بلوك مش متوقع");
         }
         root = new Node();
         root.isRoot = true;
@@ -83,7 +83,7 @@ final class NtfsIndex {
             int inCluster = (int) (pos % w.clusterSize());
             long[] run = runFor(a.runs, vcn);
             if (run == null) {
-                throw new IOException("read past the end of the folder index");
+                throw new IOException("محاولة قراءة بعد آخر فهرس الفولدر");
             }
             long left = (run[2] - (vcn - run[0])) * (long) w.clusterSize() - inCluster;
             int n = (int) Math.min(dst.length - done, left);
@@ -183,7 +183,7 @@ final class NtfsIndex {
                 split(n, path);
             }
         }
-        throw new IOException("the folder index would not take the new name");
+        throw new IOException("فهرس الفولدر رفض الاسم الجديد");
     }
 
     private boolean fits(Node n, int length) {
@@ -206,7 +206,7 @@ final class NtfsIndex {
                 int cmp = collate(key, e.key);
                 if (cmp == 0) {
                     if (insert) {
-                        throw new IOException("a file with that name is already in the folder");
+                        throw new IOException("فيه ملف بنفس الاسم في الفولدر خلاص");
                     }
                     child = -1;
                     break;
@@ -223,13 +223,13 @@ final class NtfsIndex {
             }
             n = block(child);
         }
-        throw new IOException("the folder index is too deep");
+        throw new IOException("فهرس الفولدر متعمق أكتر من اللازم");
     }
 
     private Node block(long vcn) throws IOException {
         Node n = blocks.get(vcn);
         if (n == null) {
-            throw new IOException("the folder index points at a block that is not there");
+            throw new IOException("فهرس الفولدر بيشاور على بلوك مش موجود");
         }
         return n;
     }
@@ -237,7 +237,7 @@ final class NtfsIndex {
     private void split(Node n, Path path) throws IOException {
         int count = n.ents.size() - 1;
         if (count < 2) {
-            throw new IOException("a folder index block is too full to split");
+            throw new IOException("بلوك في فهرس الفولدر مليان أكتر من إنه يتقسم");
         }
         int median = count / 2 - 1;
         Ent med = n.ents.get(median);
@@ -329,7 +329,7 @@ final class NtfsIndex {
     private long allocBlock() throws IOException {
         NtfsRecord.Attr bitmap = dir.attr(NtfsRecord.ATTR_BITMAP, NtfsWriter.INDEX_NAME);
         if (bitmap == null || bitmap.nonResident) {
-            throw new IOException("this folder's index bitmap is not one this writer handles");
+            throw new IOException("خريطة فهرس الفولدر ده مش من النوع اللي الكاتب ده بيتعامل معاه");
         }
         NtfsBitmap bm = new NtfsBitmap(w.dev(), w.clusterSize(), bitmap);
         long bit = bm.findFreeRun(1, freeHint);
@@ -342,11 +342,11 @@ final class NtfsIndex {
             bm.grow(bm.bits() + 64);
             if (dir.freeBytes() < 0) {
                 bitmap.setResidentValue(before);
-                throw new IOException("this folder has grown past what its record can index");
+                throw new IOException("الفولدر كبر أكتر من اللي سجله يقدر يفهرسه");
             }
             bit = bm.findFreeRun(1, freeHint);
             if (bit < 0) {
-                throw new IOException("this folder's index has no free block slot");
+                throw new IOException("فهرس الفولدر مبقى فيه مكان لبلوك جديد");
             }
         }
         long vcn = bit * w.clustersPerBlock();
@@ -402,7 +402,7 @@ final class NtfsIndex {
         int pos = path.pos.get(path.pos.size() - 1);
         Ent e = n.ents.get(pos);
         if (e.end) {
-            throw new IOException("that name is not in this folder");
+            throw new IOException("الاسم ده مش في الفولدر ده");
         }
         if (e.child >= 0) {
             // an entry in a branch node: its successor from the leaf below takes its place
@@ -420,7 +420,7 @@ final class NtfsIndex {
             }
             Ent succ = cur.ents.get(0);
             if (succ.end) {
-                throw new IOException("the folder index has an empty block");
+                throw new IOException("فهرس الفولدر فيه بلوك فاضي");
             }
             e.key = succ.key;
             e.mref = succ.mref;
@@ -472,7 +472,7 @@ final class NtfsIndex {
             insert(prev.key, prev.mref);
             return;
         }
-        throw new IOException("the folder index would not give up the entry");
+        throw new IOException("فهرس الفولدر رفض يسيب المدخل");
     }
 
     /** A directory with no index blocks: everything back in the root attribute. */
@@ -506,7 +506,7 @@ final class NtfsIndex {
             NtfsRecord.Attr ir = dir.attr(NtfsRecord.ATTR_INDEX_ROOT, NtfsWriter.INDEX_NAME);
             ir.setResidentValue(rootValue());
             if (dir.freeBytes() < 0) {
-                throw new IOException("the folder record has no room left for its index");
+                throw new IOException("سجل الفولدر مبقى فيه مكان لفهرسه");
             }
         }
         rootDirty = false;
@@ -567,7 +567,7 @@ final class NtfsIndex {
             int inCluster = (int) (pos % w.clusterSize());
             long[] run = runFor(ia.runs, vcn);
             if (run == null) {
-                throw new IOException("write past the end of the folder index");
+                throw new IOException("محاولة كتابة بعد آخر فهرس الفولدر");
             }
             long left = (run[2] - (vcn - run[0])) * (long) w.clusterSize() - inCluster;
             int len = (int) Math.min(size - done, left);

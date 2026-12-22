@@ -10,8 +10,8 @@ android {
         applicationId = "com.soultechnologies.soulread"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "2.2.0"
+        versionCode = 10
+        versionName = "3.0.1-ntfs"
     }
 
     signingConfigs {

@@ -39,13 +39,13 @@ public final class NtfsFs implements Fs {
         byte[] b = new byte[Math.max(512, dev.blockSize())];
         dev.read(0, b, 0, b.length);
         if (!Bytes.matches(b, 3, "NTFS    ")) {
-            throw new IOException("not an NTFS volume");
+            throw new IOException("القرص ده مش NTFS");
         }
         bytesPerSector = Bytes.u16(b, 11);
         int spc = Bytes.u8(b, 13);
         if (bytesPerSector < 512 || bytesPerSector > 4096 || Integer.bitCount(bytesPerSector) != 1
                 || spc == 0 || Integer.bitCount(spc) != 1) {
-            throw new IOException("bad NTFS geometry");
+            throw new IOException("بيانات تقسيمة NTFS على القرص مش سليمة");
         }
         clusterSize = bytesPerSector * spc;
         // NTFS boot sector: total sectors at 0x28, MFT LCN at 0x30, MFT mirror at 0x38,
@@ -57,17 +57,17 @@ public final class NtfsFs implements Fs {
         recordSize = cpr > 0 ? cpr * clusterSize : (1 << Math.min(16, -cpr));
         indexBufferSize = cpi > 0 ? cpi * clusterSize : (1 << Math.min(16, -cpi));
         if (recordSize < 512 || recordSize > 65536 || indexBufferSize < 512 || indexBufferSize > 65536) {
-            throw new IOException("bad NTFS record size");
+            throw new IOException("حجم سجل NTFS على القرص غريب");
         }
         byte[] rec0 = new byte[recordSize];
         RunList.readAligned(dev, mftLcn * (long) clusterSize, rec0, 0, recordSize);
         Record r0 = new Record(0, rec0, bytesPerSector);
         if (!r0.valid) {
-            throw new IOException("the MFT record 0 is damaged");
+            throw new IOException("أول سجل في جدول الملفات (MFT) تالف");
         }
         Attr data = r0.firstAttr(ATTR_DATA);
         if (data == null || !data.nonResident || data.runs == null) {
-            throw new IOException("the MFT is not where the boot sector says it is");
+            throw new IOException("جدول الملفات مش في المكان اللي بيقول عليه قطاع البداية");
         }
         mftRuns = data.runs;
         mftDataSize = data.dataSize;
@@ -86,11 +86,11 @@ public final class NtfsFs implements Fs {
         RunList.readAligned(dev, mftLcn * (long) clusterSize, rec0, 0, recordSize);
         Record r0 = new Record(0, rec0, bytesPerSector);
         if (!r0.valid) {
-            throw new IOException("the MFT record 0 is damaged");
+            throw new IOException("أول سجل في جدول الملفات (MFT) تالف");
         }
         Attr data = r0.firstAttr(ATTR_DATA);
         if (data == null || !data.nonResident || data.runs == null) {
-            throw new IOException("the MFT is not where the boot sector says it is");
+            throw new IOException("جدول الملفات مش في المكان اللي بيقول عليه قطاع البداية");
         }
         mftRuns = data.runs;
         mftDataSize = data.dataSize;
@@ -173,7 +173,7 @@ public final class NtfsFs implements Fs {
     public List<FsEntry> list(FsEntry dir) throws IOException {
         Record rec = dir == null ? rootRecord : record(dir.id);
         if (rec == null) {
-            throw new IOException("that directory cannot be read");
+            throw new IOException("مش قادر أقرا الفولدر ده");
         }
         List<FsEntry> out = new ArrayList<>();
         Attr ir = rec.firstAttr(ATTR_INDEX_ROOT);
@@ -306,7 +306,7 @@ public final class NtfsFs implements Fs {
     public RandomAccess randomAccess(FsEntry file) throws IOException {
         Record rec = record(file.id);
         if (rec == null) {
-            throw new IOException("that file cannot be read");
+            throw new IOException("مش قادر أقرا الملف ده");
         }
         List<Attr> extents = dataExtents(rec);
         if (extents.isEmpty()) {
@@ -353,7 +353,7 @@ public final class NtfsFs implements Fs {
         }
         for (Attr a : extents) {
             if ((a.flags & 0x0001) != 0) {
-                throw new IOException("compressed NTFS files cannot be played straight from the drive");
+                throw new IOException("الملفات المضغوطة على NTFS مش بتتشغل على طول من الهارد");
             }
         }
         long size = 0;
@@ -399,7 +399,7 @@ public final class NtfsFs implements Fs {
     public InputStream open(FsEntry file) throws IOException {
         Record rec = record(file.id);
         if (rec == null) {
-            throw new IOException("that file cannot be read");
+            throw new IOException("مش قادر أقرا الملف ده");
         }
         List<Attr> extents = dataExtents(rec);
         if (extents.isEmpty()) {
@@ -411,7 +411,7 @@ public final class NtfsFs implements Fs {
         }
         for (Attr a : extents) {
             if ((a.flags & 0x0001) != 0) {
-                throw new IOException("compressed NTFS files are not supported yet");
+                throw new IOException("الملفات المضغوطة على NTFS مش مدعومة لحد دلوقتي");
             }
         }
         long size = 0;
