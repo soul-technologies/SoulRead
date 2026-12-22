@@ -70,6 +70,10 @@ final class Fmt {
         return kindOf(name).equals("image");
     }
 
+    static boolean isVideo(String name) {
+        return kindOf(name).equals("video");
+    }
+
     static String extOf(String name) {
         if (name == null) {
             return "";

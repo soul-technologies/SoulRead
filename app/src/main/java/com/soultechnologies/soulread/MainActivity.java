@@ -3523,8 +3523,15 @@ public final class MainActivity extends Activity {
 
     // ---------------------------------------------------------------- thumbnails
 
+    /** Longest side of a cached thumbnail, in pixels. Covers the grid card on a 3x screen. */
+    private static final int THUMB_PX = 200;
+
     private void loadThumb(final FsEntry entry, final ImageView target, final String key) {
-        if (entry == null || entry.directory || !Fmt.isImage(entry.name) || entry.size > 16L * 1024 * 1024) {
+        if (entry == null || entry.directory) {
+            return;
+        }
+        final boolean video = Fmt.isVideo(entry.name);
+        if (!video && (!Fmt.isImage(entry.name) || entry.size > 16L * 1024 * 1024)) {
             return;
         }
         Bitmap cached = thumbCache.get(key);
@@ -3542,19 +3549,24 @@ public final class MainActivity extends Activity {
                 Bitmap bmp = null;
                 try {
                     if (activeFs == null || transferRunning) return;
-                    BitmapFactory.Options bounds = new BitmapFactory.Options();
-                    bounds.inJustDecodeBounds = true;
-                    try (InputStream in = activeFs.open(entry)) {
-                        BitmapFactory.decodeStream(in, null, bounds);
-                    }
-                    int sample = 1;
-                    while (bounds.outWidth / (sample * 2) > 160 || bounds.outHeight / (sample * 2) > 160) {
-                        sample *= 2;
-                    }
-                    BitmapFactory.Options opts = new BitmapFactory.Options();
-                    opts.inSampleSize = sample;
-                    try (InputStream in = activeFs.open(entry)) {
-                        bmp = BitmapFactory.decodeStream(in, null, opts);
+                    if (video) {
+                        // a frame straight off the drive, through the same reader the player uses
+                        bmp = VideoThumbs.frame(activeFs, entry, THUMB_PX);
+                    } else {
+                        BitmapFactory.Options bounds = new BitmapFactory.Options();
+                        bounds.inJustDecodeBounds = true;
+                        try (InputStream in = activeFs.open(entry)) {
+                            BitmapFactory.decodeStream(in, null, bounds);
+                        }
+                        int sample = 1;
+                        while (bounds.outWidth / (sample * 2) > 160 || bounds.outHeight / (sample * 2) > 160) {
+                            sample *= 2;
+                        }
+                        BitmapFactory.Options opts = new BitmapFactory.Options();
+                        opts.inSampleSize = sample;
+                        try (InputStream in = activeFs.open(entry)) {
+                            bmp = BitmapFactory.decodeStream(in, null, opts);
+                        }
                     }
                     if (bmp != null) {
                         thumbCache.put(key, bmp);
@@ -3583,6 +3595,7 @@ public final class MainActivity extends Activity {
 
     private static final class RowHolder {
         ImageView icon;
+        ImageView play;
         TextView name;
         TextView meta;
         CheckBox check;
@@ -3590,6 +3603,7 @@ public final class MainActivity extends Activity {
 
     private static final class GridHolder {
         ImageView icon;
+        ImageView play;
         TextView name;
         TextView meta;
         CheckBox check;
@@ -3641,6 +3655,10 @@ public final class MainActivity extends Activity {
                     top.addView(cb, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                             Gravity.TOP | Gravity.START));
+                    ImageView play = new ImageView(MainActivity.this);
+                    play.setImageResource(R.drawable.ic_play);
+                    play.setVisibility(View.GONE);
+                    top.addView(play, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.BOTTOM | Gravity.END));
                     card.addView(top, new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, dp(76)));
 
@@ -3660,6 +3678,7 @@ public final class MainActivity extends Activity {
 
                     h = new GridHolder();
                     h.icon = icon;
+                    h.play = play;
                     h.name = name;
                     h.meta = meta;
                     h.check = cb;
@@ -3676,7 +3695,9 @@ public final class MainActivity extends Activity {
                 h.meta.setText(item.meta);
                 h.check.setVisibility(selectMode && item.entry != null ? View.VISIBLE : View.GONE);
                 h.check.setChecked(selected);
-                if (item.entry != null && Fmt.isImage(item.entry.name)) {
+                boolean video = item.entry != null && Fmt.isVideo(item.entry.name);
+                h.play.setVisibility(video ? View.VISIBLE : View.GONE);
+                if (item.entry != null && (Fmt.isImage(item.entry.name) || video)) {
                     loadThumb(item.entry, h.icon, thumbKey);
                 }
                 return card;
@@ -3700,9 +3721,15 @@ public final class MainActivity extends Activity {
                 row.addView(cb, new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+                FrameLayout iconBox = new FrameLayout(MainActivity.this);
                 ImageView icon = new ImageView(MainActivity.this);
                 icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                row.addView(icon, new LinearLayout.LayoutParams(dp(40), dp(40)));
+                iconBox.addView(icon, new FrameLayout.LayoutParams(dp(40), dp(40)));
+                ImageView play = new ImageView(MainActivity.this);
+                play.setImageResource(R.drawable.ic_play);
+                play.setVisibility(View.GONE);
+                iconBox.addView(play, new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.BOTTOM | Gravity.END));
+                row.addView(iconBox, new LinearLayout.LayoutParams(dp(40), dp(40)));
 
                 LinearLayout col = new LinearLayout(MainActivity.this);
                 col.setOrientation(LinearLayout.VERTICAL);
@@ -3720,6 +3747,7 @@ public final class MainActivity extends Activity {
 
                 holder = new RowHolder();
                 holder.icon = icon;
+                holder.play = play;
                 holder.name = name;
                 holder.meta = meta;
                 holder.check = cb;
@@ -3736,7 +3764,9 @@ public final class MainActivity extends Activity {
             holder.meta.setText(item.meta);
             holder.check.setVisibility(selectMode && item.entry != null ? View.VISIBLE : View.GONE);
             holder.check.setChecked(selected);
-            if (item.entry != null && Fmt.isImage(item.entry.name)) {
+            boolean video = item.entry != null && Fmt.isVideo(item.entry.name);
+            holder.play.setVisibility(video ? View.VISIBLE : View.GONE);
+            if (item.entry != null && (Fmt.isImage(item.entry.name) || video)) {
                 loadThumb(item.entry, holder.icon, thumbKey);
             }
             return row;
