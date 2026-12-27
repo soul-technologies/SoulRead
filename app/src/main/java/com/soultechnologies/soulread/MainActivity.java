@@ -24,6 +24,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
 import android.text.Editable;
 import android.text.TextUtils;
@@ -172,6 +173,8 @@ public final class MainActivity extends Activity {
     private boolean backCallbackRegistered;
     private Object backCallback;
     private MediaPlayer player;
+    /** The descriptor the player reads through, kept open for as long as it plays. */
+    private ParcelFileDescriptor playerFd;
     private AlertDialog playerDialog;
     private final Runnable[] playerUpdaterRef = {null};
     private final ArrayDeque<FsEntry> dirStack = new ArrayDeque<>();
@@ -2535,6 +2538,7 @@ public final class MainActivity extends Activity {
     }
 
     private void disconnect(String why) {
+        DriveFd.clear();
         closeDrive();
         showIdle(why);
     }
@@ -3176,11 +3180,31 @@ public final class MainActivity extends Activity {
         io.execute(new Runnable() {
             @Override
             public void run() {
+                ParcelFileDescriptor opened = null;
                 try {
-                    final RandomAccess source = fs.randomAccess(entry);
                     final MediaPlayer mp = new MediaPlayer();
-                    mp.setDataSource(new DriveMediaSource(source));
+                    final ParcelFileDescriptor fd;
+                    try {
+                        fd = DriveFd.open(MainActivity.this, fs, entry);
+                    } catch (IOException e) {
+                        throw new IOException("مش قادر أفتح الملف للقراءة: " + e.getMessage());
+                    }
+                    opened = fd;
+                    if (fd != null) {
+                        // a real, seekable descriptor: the framework can jump around inside
+                        // the file, which is what an MP4 with its index at the end needs
+                        mp.setDataSource(fd.getFileDescriptor());
+                    } else {
+                        final RandomAccess source = fs.randomAccess(entry);
+                        mp.setDataSource(new DriveMediaSource(source));
+                    }
                     mp.prepare();
+                    if (fd != null) {
+                        synchronized (MainActivity.this) {
+                            playerFd = fd;
+                        }
+                        opened = null;
+                    }
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -3199,6 +3223,12 @@ public final class MainActivity extends Activity {
                         }
                     });
                 } catch (final Exception e) {
+                    if (opened != null) {
+                        try {
+                            opened.close();
+                        } catch (IOException ignored) {
+                        }
+                    }
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -3238,6 +3268,15 @@ public final class MainActivity extends Activity {
             try {
                 old.release();
             } catch (RuntimeException ignored) {
+            }
+        }
+        synchronized (this) {
+            if (playerFd != null) {
+                try {
+                    playerFd.close();
+                } catch (IOException ignored) {
+                }
+                playerFd = null;
             }
         }
         if (playerDialog != null) {
@@ -3323,6 +3362,38 @@ public final class MainActivity extends Activity {
         io.execute(new Runnable() {
             @Override
             public void run() {
+                // First choice: hand out the drive itself through a descriptor. Nothing is
+                // copied, so a big video opens as fast as a small one.
+                final Fs activeFs = fs;
+                if (activeFs != null) {
+                    try {
+                        final Uri streamed = DriveFd.uriFor(MainActivity.this, activeFs, entry);
+                        ParcelFileDescriptor probe = getContentResolver()
+                                .openFileDescriptor(streamed, "r");
+                        if (probe != null) {
+                            probe.close();
+                            main.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (!isAlive()) return;
+                                    busyPanel.setVisibility(View.GONE);
+                                    showBrowser();
+                                    Intent view = new Intent(Intent.ACTION_VIEW);
+                                    view.setDataAndType(streamed, Fmt.mimeOf(entry.name));
+                                    view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                    try {
+                                        startActivity(view);
+                                    } catch (RuntimeException e) {
+                                        toast("مفيش تطبيق على الموبايل يفتح النوع ده");
+                                    }
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                        // fall through to the copy
+                    }
+                }
                 try {
                     File target = copyToPreviewCache(entry);
                     final Uri uri = CacheFiles.uriFor(MainActivity.this, target);
@@ -4683,7 +4754,7 @@ public final class MainActivity extends Activity {
                     if (activeFs == null || transferRunning) return;
                     if (video) {
                         // a frame straight off the drive, through the same reader the player uses
-                        bmp = VideoThumbs.frame(activeFs, entry, THUMB_PX);
+                        bmp = VideoThumbs.frame(MainActivity.this, activeFs, entry, THUMB_PX);
                     } else {
                         BitmapFactory.Options bounds = new BitmapFactory.Options();
                         bounds.inJustDecodeBounds = true;

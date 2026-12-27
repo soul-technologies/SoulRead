@@ -44,6 +44,12 @@
             android:foregroundServiceType="dataSync" />
 
         <provider
+            android:name=".DriveFiles"
+            android:authorities="${applicationId}.drive"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
             android:name=".CacheFiles"
             android:authorities="${applicationId}.cache"
             android:exported="false"

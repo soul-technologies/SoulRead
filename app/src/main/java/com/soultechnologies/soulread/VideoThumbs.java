@@ -21,17 +21,29 @@ final class VideoThumbs {
     }
 
     /** A frame no larger than maxPx on its longest side, or null when it cannot be decoded. */
-    static Bitmap frame(Fs fs, FsEntry entry, int maxPx) {
+    static Bitmap frame(android.content.Context context, Fs fs, FsEntry entry, int maxPx) {
         if (fs == null || entry == null || entry.size <= 0) {
             return null;
         }
         RandomAccess ra = null;
         DriveMediaSource source = null;
         MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        android.os.ParcelFileDescriptor fd = null;
         try {
-            ra = fs.randomAccess(entry);
-            source = new DriveMediaSource(ra);
-            retriever.setDataSource(source);
+            // A descriptor the framework can seek is the only form that works here: the
+            // retriever runs in another process and cannot reach the drive by path.
+            try {
+                fd = DriveFd.open(context, fs, entry);
+            } catch (java.io.IOException ignored) {
+                fd = null;
+            }
+            if (fd != null) {
+                retriever.setDataSource(fd.getFileDescriptor());
+            } else {
+                ra = fs.randomAccess(entry);
+                source = new DriveMediaSource(ra);
+                retriever.setDataSource(source);
+            }
             long atUs = frameTimeUs(retriever);
             Bitmap bmp = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
@@ -52,6 +64,12 @@ final class VideoThumbs {
         } catch (Exception | OutOfMemoryError e) {
             return null;
         } finally {
+            if (fd != null) {
+                try {
+                    fd.close();
+                } catch (java.io.IOException ignored) {
+                }
+            }
             try {
                 retriever.release();
             } catch (Exception ignored) {
