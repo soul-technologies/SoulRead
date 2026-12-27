@@ -10,8 +10,14 @@ android {
         applicationId = "com.soultechnologies.soulread"
         minSdk = 26
         targetSdk = 36
-        versionCode = 11
-        versionName = "3.0.2"
+        versionCode = 12
+        versionName = "3.1.0"
+
+        // libVLC ships four architectures and this phone is 64-bit ARM; carrying the other
+        // three would triple the download for nothing.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     signingConfigs {
@@ -55,4 +61,18 @@ android {
     lint {
         abortOnError = false
     }
+
+    packaging {
+        // Compressed in the APK: the libraries are 50 MB on their own, and 22 MB is a
+        // download he can make on a phone.
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    // The second player, LGPL v2.1: it opens what the phone's own decoders refuse - AVI with
+    // DivX, WMV, AC3 and DTS sound. The built-in player stays the default.
+    implementation("org.videolan.android:libvlc-all:3.6.5")
 }

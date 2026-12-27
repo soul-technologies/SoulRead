@@ -3235,22 +3235,58 @@ public final class MainActivity extends Activity {
                             if (!isAlive()) return;
                             busyPanel.setVisibility(View.GONE);
                             showBrowser();
-                            new AlertDialog.Builder(MainActivity.this)
-                                    .setTitle("تعذر التشغيل الداخلي")
-                                    .setMessage("الصيغة أو الكودك غير مدعوم في المشغل المدمج (" + e.getMessage() + ").\nتجرب فتحه بمشغل خارجي (زي VLC)؟")
-                                    .setPositiveButton("فتح خارجي", new DialogInterface.OnClickListener() {
-                                        @Override
-                                        public void onClick(DialogInterface d, int w) {
-                                            openWithOneCopy(entry);
-                                        }
-                                    })
-                                    .setNegativeButton("إلغاء", null)
-                                    .show();
+                            playWithVlc(entry, String.valueOf(e.getMessage()));
                         }
                     });
                 }
             }
         });
+    }
+
+    /**
+     * The built-in player refused the file. libVLC brings its own decoders, so it gets the
+     * same drive through the same descriptor; only if it also fails does he get offered the
+     * hand-off to another app.
+     */
+    private void playWithVlc(final FsEntry entry, final String why) {
+        Uri streamed = null;
+        try {
+            if (fs != null) {
+                streamed = DriveFd.uriFor(this, fs, entry);
+            }
+        } catch (RuntimeException ignored) {
+            streamed = null;
+        }
+        if (streamed != null) {
+            AlertDialog dialog = null;
+            try {
+                dialog = VlcPlayer.play(this, colors, streamed, entry.name, new Runnable() {
+                    @Override
+                    public void run() {
+                        playerDialog = null;
+                    }
+                });
+            } catch (Throwable ignored) {
+                dialog = null;
+            }
+            if (dialog != null) {
+                playerDialog = dialog;
+                dialog.show();
+                return;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("تعذر التشغيل")
+                .setMessage("المشغل المدمج ومحرّك libVLC الاتنين مش قدروا يفتحوا الملف ده (" + why + ").\n"
+                        + "ممكن تفتحه بمشغل خارجي زي VLC؟")
+                .setPositiveButton("فتح خارجي", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        openWithOneCopy(entry);
+                    }
+                })
+                .setNegativeButton("إلغاء", null)
+                .show();
     }
 
     private void stopPlayer() {

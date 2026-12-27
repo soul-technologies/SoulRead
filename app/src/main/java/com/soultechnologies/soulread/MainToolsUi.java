@@ -301,7 +301,7 @@ final class MainToolsUi {
     }
 
     static void showAboutAndDiagnostics(final Activity act, final String diagnostic) {
-        String text = "Soul Read 3.0.2\n"
+        String text = "Soul Read 3.1.0\n"
                 + "AHMED ADEL / Soul Technologies\n\n"
                 + "بيقرا الهارد الخارجي على الموبايل من غير روت: NTFS و exFAT و FAT32 / FAT16 / FAT12.\n"
                 + "بيشغّل الصوت والفيديو من الهارد نفسه، وبيعرض الصور و PDF والملفات النصية ويفحص/يفك أرشيفات ZIP.\n"
@@ -310,6 +310,9 @@ final class MainToolsUi {
                 + "بيقول نوع اللي موصول: فلاشة، هارد، قارئ كروت، كاميرا أو موبايل، كيبورد، ماوس.\n"
                 + "الكيبورد والماوس بيشتغلوا جوه التطبيق، والموبايل أو الكاميرا بتتفتح على وضع نقل الملفات.\n"
                 + "البحث بيبحث في الفولدر اللي انت واقف فيه، أو القسم، أو الهارد كله، ويتفلتر بالنوع.\n\n"
+                + "بيشغّل الوسائط بمشغل أندرويد المدمج، ولو الملف مش مدعوم فيه بيفتحه بمحرّك libVLC "
+                + org.videolan.libvlc.LibVLC.version() + " (رخصة LGPL v2.1، والمصدر على "
+                + "https://code.videolan.org/videolan/libvlcjni). مفيش أي التزام على كود التطبيق نفسه من الرخصة دي.\n\n"
                 + "الحدود المعروفة:\n"
                 + "• NTFS قراءة فقط عمدًا لحماية بيانات الهارد من أي تلف.\n"
                 + "• الكتابة على exFAT و FAT32 و FAT16.\n"
