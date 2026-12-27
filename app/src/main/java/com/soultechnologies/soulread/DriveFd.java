@@ -35,6 +35,12 @@ final class DriveFd {
     private static final Map<String, Source> OPEN = new ConcurrentHashMap<>();
     private static final AtomicLong SEQ = new AtomicLong(1);
     private static Handler handler;
+    /** Descriptors currently open: while this is above zero the process has to stay alive. */
+    private static final AtomicLong LIVE = new AtomicLong(0);
+    /** A hand-off leaves an entry behind for each file; keep a handful, not the whole session. */
+    private static final int MAX_REGISTERED = 8;
+    /** One read may not hold the drive for longer than this; the framework asks again. */
+    private static final int MAX_READ = 64 * 1024;
 
     /** A file on the drive, kept so a content URI can be served later. */
     static final class Source {
@@ -88,6 +94,9 @@ final class DriveFd {
                 if (want > data.length) {
                     want = data.length;
                 }
+                if (want > MAX_READ) {
+                    want = MAX_READ;
+                }
                 try {
                     int n = source.readAt(offset, data, 0, want);
                     return n < 0 ? 0 : n;
@@ -103,13 +112,35 @@ final class DriveFd {
                 } catch (IOException ignored) {
                     // the descriptor is going away either way
                 }
+                if (LIVE.decrementAndGet() <= 0) {
+                    LIVE.set(0);
+                    HoldService.release(context);
+                }
             }
         };
-        return sm.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, callback, handler());
+        ParcelFileDescriptor fd = sm.openProxyFileDescriptor(
+                ParcelFileDescriptor.MODE_READ_ONLY, callback, handler());
+        if (fd != null) {
+            // a reader outside the app keeps reading through us: stay alive for it
+            LIVE.incrementAndGet();
+            HoldService.hold(context, "بيقرا من الهارد", entry.name);
+        }
+        return fd;
     }
 
     /** Register a file so another app can open it by content URI, and return that URI. */
     static Uri uriFor(Context context, Fs fs, FsEntry entry) {
+        while (OPEN.size() >= MAX_REGISTERED) {
+            String oldest = null;
+            for (String key : OPEN.keySet()) {
+                oldest = key;
+                break;
+            }
+            if (oldest == null) {
+                break;
+            }
+            OPEN.remove(oldest);
+        }
         String token = Long.toString(SEQ.getAndIncrement(), 36);
         OPEN.put(token, new Source(fs, entry));
         return new Uri.Builder()

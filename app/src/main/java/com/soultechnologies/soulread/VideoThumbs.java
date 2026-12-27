@@ -64,16 +64,16 @@ final class VideoThumbs {
         } catch (Exception | OutOfMemoryError e) {
             return null;
         } finally {
+            try {
+                retriever.release();
+            } catch (Exception ignored) {
+                // nothing left to release
+            }
             if (fd != null) {
                 try {
                     fd.close();
                 } catch (java.io.IOException ignored) {
                 }
-            }
-            try {
-                retriever.release();
-            } catch (Exception ignored) {
-                // nothing left to release
             }
             if (source != null) {
                 try {

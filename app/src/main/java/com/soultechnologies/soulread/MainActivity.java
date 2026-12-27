@@ -181,6 +181,10 @@ public final class MainActivity extends Activity {
     private final ArrayDeque<String> pathStack = new ArrayDeque<>();
     private boolean showingVolumes;
     private PowerManager.WakeLock cpuLock;
+    /** How many things are running that need the screen and the CPU awake. */
+    private int screenHolds;
+    /** Whether the player is currently one of them, so it gives back exactly what it took. */
+    private boolean playerScreenHeld;
     private boolean transferRunning;
     private VolumeIndex.Result volumeIndex;
     private boolean indexMode;
@@ -361,7 +365,7 @@ public final class MainActivity extends Activity {
         // The screen stays on for as long as the app is in front: every screen, every mode,
         // not only while a transfer runs. The flag lives on this window, so it also covers the
         // dialogs drawn above it, and it is dropped by the system when the app is not visible.
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
         prefs = new AppPrefs(this);
         colors = AppColors.of(prefs.isLightTheme());
         usb = (UsbManager) getSystemService(Context.USB_SERVICE);
@@ -478,7 +482,6 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        acquireCpuLock();
         if (pendingDevice != null && device == null && usb != null && usb.hasPermission(pendingDevice)) {
             UsbDevice d = pendingDevice;
             pendingDevice = null;
@@ -490,8 +493,31 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
-        releaseCpuLock();
         super.onPause();
+    }
+
+    /**
+     * The screen and the CPU are held only while something is actually running - a transfer,
+     * a player, or a file another app is reading through us. Sitting on a screen with nothing
+     * happening is not a reason to keep the phone awake.
+     */
+    private void screenHold(boolean on) {
+        screenHolds = Math.max(0, screenHolds + (on ? 1 : -1));
+        applyScreenPolicy();
+    }
+
+    private void applyScreenPolicy() {
+        try {
+            if (screenHolds > 0) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                acquireCpuLock();
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                releaseCpuLock();
+            }
+        } catch (RuntimeException ignored) {
+            // never let a window flag stop the app
+        }
     }
 
     /**
@@ -3218,6 +3244,8 @@ public final class MainActivity extends Activity {
                             busyPanel.setVisibility(View.GONE);
                             showBrowser();
                             player = mp;
+                            playerScreenHeld = true;
+                            screenHold(true);
                             playerDialog = FileViewers.showMediaPlayer(MainActivity.this, colors,
                                     mp, entry, video, main, playerUpdaterRef, viewerActions());
                         }
@@ -3264,6 +3292,10 @@ public final class MainActivity extends Activity {
                     @Override
                     public void run() {
                         playerDialog = null;
+                        if (playerScreenHeld) {
+                            playerScreenHeld = false;
+                            screenHold(false);
+                        }
                     }
                 });
             } catch (Throwable ignored) {
@@ -3271,6 +3303,8 @@ public final class MainActivity extends Activity {
             }
             if (dialog != null) {
                 playerDialog = dialog;
+                playerScreenHeld = true;
+                screenHold(true);
                 dialog.show();
                 return;
             }
@@ -3318,6 +3352,10 @@ public final class MainActivity extends Activity {
         if (playerDialog != null) {
             dismissSafely(playerDialog);
             playerDialog = null;
+        }
+        if (playerScreenHeld) {
+            playerScreenHeld = false;
+            screenHold(false);
         }
     }
 
@@ -3373,6 +3411,18 @@ public final class MainActivity extends Activity {
 
     private File copyToPreviewCache(FsEntry entry) throws IOException {
         File cache = CacheFiles.previewDir(this);
+        // This copy exists only for the rare app that cannot take a content URI. It is not
+        // worth minutes of copying or a full phone, so say so instead of trying.
+        long limit = 200L * 1024L * 1024L;
+        if (entry.size > limit) {
+            throw new IOException("الملف أكبر من ٢٠٠ ميجا، والنسخة المؤقتة دي للطوارئ بس. "
+                    + "افتحه بمشغل بياخد الملف من التطبيق مباشرة، أو انسخه للموبايل بنفسك.");
+        }
+        long free = cache.getUsableSpace();
+        if (entry.size > 0 && free < entry.size + (32L * 1024L * 1024L)) {
+            throw new IOException("مفيش مساحة كفاية في ذاكرة الموبايل لنسخة مؤقتة من الملف ده ("
+                    + Fmt.size(entry.size) + " والمتاح " + Fmt.size(free) + ").");
+        }
         File[] old = cache.listFiles();
         if (old != null) {
             for (File f : old) {
@@ -3644,6 +3694,7 @@ public final class MainActivity extends Activity {
         final boolean verify = prefs.isVerifyChecksum();
 
         transferRunning = true;
+        screenHold(true);
         TransferHost.begin();
         TransferService.start(appContext, "نسخ للموبايل", "جاري تحضير الملفات…");
         io.execute(new Runnable() {
@@ -3681,7 +3732,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false; releaseIfDetached();
+                            transferRunning = false; screenHold(false); releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             String msg = "تم نسخ " + result.files + " ملف (" + Fmt.size(result.bytes) + ")"
@@ -3696,7 +3747,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false; releaseIfDetached();
+                            transferRunning = false; screenHold(false); releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
@@ -3746,7 +3797,7 @@ public final class MainActivity extends Activity {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    transferRunning = false; releaseIfDetached();
+                                    transferRunning = false; screenHold(false); releaseIfDetached();
                                     TransferService.stop(appContext);
                                     dismissSafely(dlg);
                                     String msg = "تم فك " + r.files + " ملف (" + Fmt.size(r.bytes) + ") إلى " + r.where;
@@ -3758,7 +3809,7 @@ public final class MainActivity extends Activity {
                             main.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    transferRunning = false; releaseIfDetached();
+                                    transferRunning = false; screenHold(false); releaseIfDetached();
                                     TransferService.stop(appContext);
                                     dismissSafely(dlg);
                                     boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
@@ -3831,7 +3882,7 @@ public final class MainActivity extends Activity {
                                     main.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            transferRunning = false; releaseIfDetached();
+                                            transferRunning = false; screenHold(false); releaseIfDetached();
                                             dismissSafely(dlg);
                                             prefs.addLog("نسخ بين أقسام", msg, true);
                                             if (isAlive()) toast(msg);
@@ -3841,7 +3892,7 @@ public final class MainActivity extends Activity {
                                     main.post(new Runnable() {
                                         @Override
                                         public void run() {
-                                            transferRunning = false; releaseIfDetached();
+                                            transferRunning = false; screenHold(false); releaseIfDetached();
                                             dismissSafely(dlg);
                                             if (isAlive()) toast("فشل النسخ: " + explain(e));
                                         }
@@ -4261,7 +4312,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false; releaseIfDetached();
+                            transferRunning = false; screenHold(false); releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             String msg = "اترفع " + result.files + " ملف (" + Fmt.size(result.bytes) + ")"
@@ -4280,7 +4331,7 @@ public final class MainActivity extends Activity {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            transferRunning = false; releaseIfDetached();
+                            transferRunning = false; screenHold(false); releaseIfDetached();
                             TransferService.stop(appContext);
                             dismissSafely(dialog);
                             boolean wasCancel = cancelled[0] || TransferService.cancelRequested.get();
